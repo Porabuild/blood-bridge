@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
+repository = "https://github.com/Porabuild/blood-bridge"
 description = "Generic GPUI 0.3.0 adapter for blood-bridge (Tier 1 cross-platform BGRA8 RenderImage surface + Tier 2 native vector painter, deferred overlays, keyed intrinsic measure, EntityInputHandler IME, cursor, clipboard, and NativeSlot mounting)"
 
 [dependencies]

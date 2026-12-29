@@ -1,0 +1,16 @@
+target/
+**/target/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.blood/
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.pdb

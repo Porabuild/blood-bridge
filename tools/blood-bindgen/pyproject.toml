@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-bindgen"
+version = "0.1.0"
+description = "Schema-driven binary protocol and widget-binding code generator for blood-bridge"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Porabuild/blood-bridge"
+Repository = "https://github.com/Porabuild/blood-bridge"
+
+[project.scripts]
+blood-bindgen = "blood_bindgen.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["blood_bindgen*"]

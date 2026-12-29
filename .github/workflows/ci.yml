@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bindgen:
+    name: blood-bindgen (Python 3.13)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Run blood-bindgen unit and fuzz tests
+        run: python -m unittest discover -s tools/blood-bindgen/tests -v
+      - name: Install blood-bindgen package and check CLI
+        run: |
+          python -m pip install --disable-pip-version-check --no-deps ./tools/blood-bindgen
+          blood-bindgen --help
+
+  blood:
+    name: blood.bridge (Blood 0.0.25)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install verified Blood 0.0.25 compiler
+        run: |
+          python - <<'PY'
+          import os, shutil, tarfile
+          from hashlib import sha256
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          version = "0.0.25"
+          name = f"blood-{version}-linux-x86_64.tar.gz"
+          expected = "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+          root = Path(os.environ["RUNNER_TEMP"]) / "blood"
+          root.mkdir(exist_ok=True)
+          archive = root / name
+          url = f"https://github.com/anomalyco/blood/releases/download/v{version}/{name}"
+          with urlopen(url, timeout=90) as resp, archive.open("wb") as out:
+              shutil.copyfileobj(resp, out)
+          actual = sha256(archive.read_bytes()).hexdigest()
+          if actual != expected:
+              raise RuntimeError(f"SHA-256 mismatch for {name}: {actual}")
+          tool = root / "compiler"
+          tool.mkdir(exist_ok=True)
+          with tarfile.open(archive) as tf:
+              tf.extractall(tool, filter="data")
+          with Path(os.environ["GITHUB_PATH"]).open("a", encoding="utf-8") as out:
+              print(tool, file=out)
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as out:
+              print(f"BLOOD_DB={root / 'db'}", file=out)
+              print(f"BLOOD_PKG_CACHE={root / 'pkgs'}", file=out)
+              print("BLOOD_JOBS=2", file=out)
+              print("BLOOD_THREADS=2", file=out)
+              print("BLOOD_NO_VERDICT_CACHE=1", file=out)
+              print("GIT_TERMINAL_PROMPT=0", file=out)
+          PY
+      - name: Install Linux headers, clang-19, and Mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 llvm-19 lld-19 libvulkan1 mesa-vulkan-drivers pkg-config \
+            libx11-dev libxkbcommon-dev libwayland-dev libssl-dev
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, and test blood.bridge
+        run: |
+          blood --version
+          blood pkg fetch
+          blood load .
+          blood check
+          python -c 'import json, subprocess; out = subprocess.check_output(["blood", "--json", "lint", "blood/bridge"], text=True); d = json.loads(out); assert d["count"] == 0, out; print("ok: 0 blood lint findings")'
+          blood test --guard blood/bridge
+
+  rust:
+    name: Rust workspace (1.101.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux Rune and GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 libasound2-dev libfontconfig1-dev \
+            libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: blood-bridge-linux
+      - name: Format, clippy, test, and doc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked -- --test-threads=2
+          cargo doc --workspace --no-deps --locked

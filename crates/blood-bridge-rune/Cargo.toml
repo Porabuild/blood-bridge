@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
+repository = "https://github.com/Porabuild/blood-bridge"
 description = "Generic Rune adapter for blood-bridge (Tier 1 O(1) Pixels GPU surface + Tier 2 POD vector painter, Portal overlays, WakeKey scheduling, cursor, IME, clipboard, and NativeSlot mounting)"
 
 [dependencies]

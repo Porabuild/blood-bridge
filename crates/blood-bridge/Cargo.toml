@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
+repository = "https://github.com/Porabuild/blood-bridge"
 description = "Generic Blood-to-native UI & fast-backend FFI runtime, typed binary codec, HostVTable, and dual-tier frame transport"
 
 [dependencies]
