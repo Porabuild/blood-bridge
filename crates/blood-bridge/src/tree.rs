@@ -9,6 +9,8 @@ use crate::session::BridgeSession;
 pub const BWT1_MAGIC: u32 = 0x4257_5431;
 /// Binary widget-tree envelope format version.
 pub const BWT1_VERSION: u16 = 1;
+/// Tree envelope flag: unconditionally apply committed host props onto persistent Blood widget state.
+pub const TREE_FLAG_FORCE_PROPS: u16 = 1;
 /// Standard `blood_bridge_dispatch_rpc` operation tag used by Mode B widget hosts.
 pub const OP_COMMIT_TREE: u32 = 0x4257_0001;
 /// Parent index sentinel marking a top-level root node.
@@ -169,6 +171,14 @@ impl WidgetTree {
     #[must_use]
     pub fn with_flags(mut self, flags: u16) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// Force Blood widget state slots to unconditionally synchronize with committed props
+    /// (useful for strictly controlled host state and re-opening dismissed overlays).
+    #[must_use]
+    pub fn force_props(mut self) -> Self {
+        self.flags |= TREE_FLAG_FORCE_PROPS;
         self
     }
 

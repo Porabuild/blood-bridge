@@ -49,8 +49,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     raw_map: dict[str, Any] | None = None
     if args.blood:
         blood_dir = Path(args.blood_dir).resolve() if args.blood_dir else schema_path.parent
+        blood_db = Path(args.blood_db).resolve() if args.blood_db else None
         map_paths = tuple(args.map_path or ())
-        raw_map = load_blood_map_from_cli(args.blood, blood_dir, map_paths)
+        raw_map = load_blood_map_from_cli(
+            args.blood, blood_dir, map_paths, blood_db=blood_db
+        )
     elif args.map:
         raw_map = json.loads(Path(args.map).read_text(encoding="utf-8"))
 
@@ -107,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     gen.add_argument("--map-out", help="Output path for filtered Blood map JSON snapshot.")
     gen.add_argument("--blood", help="Path to `blood` CLI to run `blood --json map --sig --docs`.")
     gen.add_argument("--blood-dir", help="Working directory for `blood --json map`.")
+    gen.add_argument("--blood-db", help="Optional Blood store directory forwarded as `--db`.")
     gen.add_argument(
         "--map-path",
         action="append",

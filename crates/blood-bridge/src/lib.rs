@@ -32,5 +32,5 @@ pub use session::{BridgeSession, BridgeTransport, MockTransport};
 pub use tree::{
     BWT1_MAGIC, BWT1_VERSION, ContainerProps, DecodedTree, DecodedTreeNode, KIND_NATIVE_SLOT,
     KIND_ROW, KIND_SCROLL, KIND_STACK, MAX_TREE_NODES, NativeSlotProps, NodeId, OP_COMMIT_TREE,
-    ROOT_PARENT, ScrollProps, WidgetTree, decode_tree_envelope,
+    ROOT_PARENT, ScrollProps, TREE_FLAG_FORCE_PROPS, WidgetTree, decode_tree_envelope,
 };

@@ -378,33 +378,168 @@ priv fn infer_cursor<Msg>(s: ui.web.Surface<Msg>, view_w: f32, view_h: f32) -> u
     CURSOR_DEFAULT
 }
 
-/// Compute the bounding box `(max_x, max_y)` of painted primitives for intrinsic `measure()`.
+priv fn clipped_extent(rx: f32, ry: f32, rw: f32, rh: f32, clip: [f32; 4]) -> (f32, f32) {
+    let x0 = rx
+    let y0 = ry
+    let x1 = rx + rw
+    let y1 = ry + rh
+    if clip[2u64] > 0.0 && clip[3u64] > 0.0 {
+        let cx0 = clip[0u64]
+        let cy0 = clip[1u64]
+        let cx1 = cx0 + clip[2u64]
+        let cy1 = cy0 + clip[3u64]
+        if cx0 > x0 { x0 = cx0 }
+        if cy0 > y0 { y0 = cy0 }
+        if cx1 < x1 { x1 = cx1 }
+        if cy1 < y1 { y1 = cy1 }
+        if x1 <= x0 || y1 <= y0 { return (0.0, 0.0) }
+    }
+    (if x1 > 0.0 { x1 } else { 0.0 }, if y1 > 0.0 { y1 } else { 0.0 })
+}
+
+priv fn resolve_run_clip<Msg>(run: ui.engine.TextRun, s: ui.web.Surface<Msg>) -> [f32; 4] {
+    let clip_raw = std.simd.f32x4.to_array(run.clip)
+    if (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let clips = s.shell.core.fb.clips
+        let slot = std.f32.to_bits(clip_raw[0u64])
+        if slot != 0xFFFF_FFFFu32 && slot.to_u64() < clips.len() {
+            let cr = std.simd.f32x4.to_array(clips[slot.to_u64()].rect)
+            return sanitize_clip(cr[0u64], cr[1u64], cr[2u64], cr[3u64])
+        }
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    sanitize_clip(clip_raw[0u64], clip_raw[1u64], clip_raw[2u64], clip_raw[3u64])
+}
+
+/// Compute the intrinsic bounding box `(max_x, max_y)` of painted base-layer primitives
+/// for host `measure()` so opening a dropdown/popover/tooltip overlay does not reflow
+/// inline sibling layouts, scroll overscan never inflates bounds past its clip rect,
+/// vector/slot-only widgets report their true extent, and overlay-only surfaces report `(0, 0)`.
 priv fn measure_content_bounds<Msg>(s: ui.web.Surface<Msg>) -> (f32, f32) {
-    let max_x: f32 = 0.0
-    let max_y: f32 = 0.0
+    let base_x: f32 = 0.0
+    let base_y: f32 = 0.0
     let quads = s.shell.core.fb.quads
+    let clips = s.shell.core.fb.clips
     for i in 0..quads.len() {
-        let r = std.simd.f32x4.to_array(quads[i].rect)
-        let rx = finite_or_zero(r[0u64]) + finite_or_zero(r[2u64])
-        let ry = finite_or_zero(r[1u64]) + finite_or_zero(r[3u64])
-        if rx > max_x { max_x = rx }
-        if ry > max_y { max_y = ry }
+        let q = quads[i]
+        if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { continue }
+        let r = std.simd.f32x4.to_array(q.rect)
+        let clip_raw = std.simd.f32x4.to_array(q.clip)
+        let clip = sanitize_clip(clip_raw[0u64], clip_raw[1u64], clip_raw[2u64], clip_raw[3u64])
+        if (q.flags & 32u32) != 0u32 {
+            let slot = (q.flags >> 16u32).to_u64()
+            if slot < clips.len() {
+                let cr = std.simd.f32x4.to_array(clips[slot].rect)
+                clip = sanitize_clip(cr[0u64], cr[1u64], cr[2u64], cr[3u64])
+            }
+        }
+        let (ex, ey) = clipped_extent(finite_or_zero(r[0u64]), finite_or_zero(r[1u64]), finite_or_zero(r[2u64]), finite_or_zero(r[3u64]), clip)
+        if ex > base_x { base_x = ex }
+        if ey > base_y { base_y = ey }
     }
     for i in 0..s.runs.len() {
-        let r = std.simd.f32x4.to_array(s.runs[i].rect)
-        let rx = finite_or_zero(r[0u64]) + finite_or_zero(r[2u64])
-        let ry = finite_or_zero(r[1u64]) + finite_or_zero(r[3u64])
-        if rx > max_x { max_x = rx }
-        if ry > max_y { max_y = ry }
+        let run = s.runs[i]
+        if (run.align & 0x80u8) != 0u8 { continue }
+        let r = std.simd.f32x4.to_array(run.rect)
+        let clip = resolve_run_clip(run, s)
+        let (ex, ey) = clipped_extent(finite_or_zero(r[0u64]), finite_or_zero(r[1u64]), finite_or_zero(r[2u64]), finite_or_zero(r[3u64]), clip)
+        if ex > base_x { base_x = ex }
+        if ey > base_y { base_y = ey }
     }
-    for i in 0..s.controls.len() {
-        let a = s.controls[i]
-        let rx = finite_or_zero(a.x) + finite_or_zero(a.w)
-        let ry = finite_or_zero(a.y) + finite_or_zero(a.h)
-        if rx > max_x { max_x = rx }
-        if ry > max_y { max_y = ry }
+    let tris = s.shell.core.fb.tris
+    for i in 0..tris.len() {
+        let tr = tris[i]
+        let meta = std.simd.u32x4.to_array(tr.meta)
+        if (meta[1u64] & ui.engine.QUAD_OVERLAY) != 0u32 { continue }
+        let a = std.simd.f32x2.to_array(tr.a)
+        let b = std.simd.f32x2.to_array(tr.b)
+        let c = std.simd.f32x2.to_array(tr.c)
+        let ax = finite_or_zero(a[0u64])
+        let ay = finite_or_zero(a[1u64])
+        let bx = finite_or_zero(b[0u64])
+        let by = finite_or_zero(b[1u64])
+        let cx = finite_or_zero(c[0u64])
+        let cy = finite_or_zero(c[1u64])
+        let min_x = std.f32.min(ax, std.f32.min(bx, cx))
+        let min_y = std.f32.min(ay, std.f32.min(by, cy))
+        let max_x = std.f32.max(ax, std.f32.max(bx, cx))
+        let max_y = std.f32.max(ay, std.f32.max(by, cy))
+        let clip: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if meta[0u64] != 0xFFFF_FFFFu32 {
+            let slot = meta[0u64].to_u64()
+            if slot < clips.len() {
+                let cr = std.simd.f32x4.to_array(clips[slot].rect)
+                clip = sanitize_clip(cr[0u64], cr[1u64], cr[2u64], cr[3u64])
+            }
+        }
+        let (ex, ey) = clipped_extent(min_x, min_y, max_x - min_x, max_y - min_y, clip)
+        if ex > base_x { base_x = ex }
+        if ey > base_y { base_y = ey }
     }
-    (max_x, max_y)
+    let strokes = s.shell.core.fb.strokes
+    for i in 0..strokes.len() {
+        let st = strokes[i]
+        let meta = std.simd.u32x4.to_array(st.meta)
+        if (meta[2u64] & ui.engine.QUAD_OVERLAY) != 0u32 { continue }
+        let ctrl = std.simd.f32x4.to_array(st.ctrl)
+        let end_w = std.simd.f32x4.to_array(st.end_w)
+        let hw = finite_or_zero(end_w[2u64])
+        let kind = meta[3u64]
+        let min_x: f32 = 0.0
+        let min_y: f32 = 0.0
+        let max_x: f32 = 0.0
+        let max_y: f32 = 0.0
+        if kind == 2u32 {
+            let cx = finite_or_zero(ctrl[0u64])
+            let cy = finite_or_zero(ctrl[1u64])
+            let rad = std.f32.max(finite_or_zero(end_w[0u64]), 0.0) + hw
+            min_x = cx - rad
+            min_y = cy - rad
+            max_x = cx + rad
+            max_y = cy + rad
+        } else if kind == 1u32 {
+            let x0 = finite_or_zero(ctrl[0u64])
+            let y0 = finite_or_zero(ctrl[1u64])
+            let x1 = finite_or_zero(ctrl[2u64])
+            let y1 = finite_or_zero(ctrl[3u64])
+            let x2 = finite_or_zero(end_w[0u64])
+            let y2 = finite_or_zero(end_w[1u64])
+            min_x = std.f32.min(x0, std.f32.min(x1, x2)) - hw
+            min_y = std.f32.min(y0, std.f32.min(y1, y2)) - hw
+            max_x = std.f32.max(x0, std.f32.max(x1, x2)) + hw
+            max_y = std.f32.max(y0, std.f32.max(y1, y2)) + hw
+        } else {
+            let x0 = finite_or_zero(ctrl[0u64])
+            let y0 = finite_or_zero(ctrl[1u64])
+            let x1 = finite_or_zero(ctrl[2u64])
+            let y1 = finite_or_zero(ctrl[3u64])
+            min_x = std.f32.min(x0, x1) - hw
+            min_y = std.f32.min(y0, y1) - hw
+            max_x = std.f32.max(x0, x1) + hw
+            max_y = std.f32.max(y0, y1) + hw
+        }
+        let clip: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if meta[0u64] != 0xFFFF_FFFFu32 {
+            let slot = meta[0u64].to_u64()
+            if slot < clips.len() {
+                let cr = std.simd.f32x4.to_array(clips[slot].rect)
+                clip = sanitize_clip(cr[0u64], cr[1u64], cr[2u64], cr[3u64])
+            }
+        }
+        let (ex, ey) = clipped_extent(min_x, min_y, max_x - min_x, max_y - min_y, clip)
+        if ex > base_x { base_x = ex }
+        if ey > base_y { base_y = ey }
+    }
+    let surfaces = s.surfaces
+    for i in 0..surfaces.len() {
+        let sf = surfaces[i]
+        if (sf.flags & ui.web.SURFACE_VISIBLE) == 0u32 || (sf.flags & ui.web.SURFACE_OVERLAY) != 0u32 { continue }
+        let clip = sanitize_clip(sf.clip_x, sf.clip_y, sf.clip_w, sf.clip_h)
+        let (ex, ey) = clipped_extent(finite_or_zero(sf.x), finite_or_zero(sf.y), finite_or_zero(sf.w), finite_or_zero(sf.h), clip)
+        if ex > base_x { base_x = ex }
+        if ey > base_y { base_y = ey }
+    }
+    (base_x, base_y)
 }
 
 /// Build the 48-word `BridgeHeader` after a surface step or edit.
@@ -770,8 +905,7 @@ pub fn BridgeHost.read_runs<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut 
     for i in 0..n {
         let r = runs[i]
         let rect = std.simd.f32x4.to_array(r.rect)
-        let clip_raw = std.simd.f32x4.to_array(r.clip)
-        let clip = sanitize_clip(clip_raw[0u64], clip_raw[1u64], clip_raw[2u64], clip_raw[3u64])
+        let clip = resolve_run_clip(r, host.surface)
         let shift = std.simd.f32x2.to_array(r.shift)
         let fo = i * RUN_STRIDE_F32
         out_f32[fo + 0u64] = finite_or_zero(rect[0u64])

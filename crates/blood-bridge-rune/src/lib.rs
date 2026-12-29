@@ -28,7 +28,7 @@ use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
 use blood_bridge::{Quad, TextRun, keys, unpremul_linear};
 use rune::{
     Align, Color, Cursor, Drag, El, Key, KeyEvent, Mods, OverlayTarget, Phase, Pixels,
-    PointerEvent, Shape, TextStyle, Tx, WakeKey, WheelEvent, canvas, el, text,
+    PointerEvent, Shape, Side, TextStyle, Tx, WakeKey, WheelEvent, canvas, el, text,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -141,6 +141,7 @@ pub struct RuneBridgeSurface {
     last_pixel_seq: u32,
     wake_key: WakeKey,
     overlay_target: Option<OverlayTarget>,
+    use_intrinsic_measure: bool,
     clipboard_mirror: Option<String>,
     last_now_ns: u64,
 }
@@ -155,6 +156,7 @@ impl RuneBridgeSurface {
             last_pixel_seq: 0,
             wake_key: WakeKey::new(wake_key_id),
             overlay_target: None,
+            use_intrinsic_measure: false,
             clipboard_mirror: None,
             last_now_ns: 1_000_000,
         };
@@ -168,6 +170,20 @@ impl RuneBridgeSurface {
     pub fn with_overlay_target(mut self, target: OverlayTarget) -> Self {
         self.overlay_target = Some(target);
         self
+    }
+
+    /// Enable intrinsic measurement mode for Mode B single-widget embedding:
+    /// sizes the inline Rune root to Blood's measured base-layer `(content_w, content_h)`
+    /// while letting overlays escape via `El::portal` without shifting sibling layout.
+    #[must_use]
+    pub fn with_intrinsic_measure(mut self, enabled: bool) -> Self {
+        self.use_intrinsic_measure = enabled;
+        self
+    }
+
+    /// Toggle intrinsic measurement mode dynamically.
+    pub fn set_intrinsic_measure(&mut self, enabled: bool) {
+        self.use_intrinsic_measure = enabled;
     }
 
     #[must_use]
@@ -359,6 +375,8 @@ impl RuneBridgeSurface {
                 &frame,
                 &self.pixels,
                 self.cursor(),
+                self.overlay_target.clone(),
+                self.use_intrinsic_measure,
                 slot_builder,
                 |_, _| None,
             );
@@ -368,6 +386,7 @@ impl RuneBridgeSurface {
             &frame,
             self.cursor(),
             self.overlay_target.clone(),
+            self.use_intrinsic_measure,
             slot_builder,
             |_, _| None,
         )
@@ -387,11 +406,9 @@ impl RuneBridgeSurface {
     {
         let frame = self.session.frame();
         let focus_key = key.to_owned();
+        let frame_for_hit = Arc::clone(&frame);
         let make_overlay_hit = move |idx: usize, q: &Quad| -> Option<El> {
-            let [qx, qy, qw, qh] = q.rect;
-            if qw <= 0.0 || qh <= 0.0 {
-                return None;
-            }
+            let [qx, qy, qw, qh] = clipped_quad_rect(&frame_for_hit, q)?;
             let fk = focus_key.clone();
             Some(
                 el().key(format!("{focus_key}-ov-hit-{idx}"))
@@ -455,6 +472,8 @@ impl RuneBridgeSurface {
                 &frame,
                 &self.pixels,
                 self.cursor(),
+                self.overlay_target.clone(),
+                self.use_intrinsic_measure,
                 slot_builder,
                 make_overlay_hit,
             )
@@ -464,6 +483,7 @@ impl RuneBridgeSurface {
                 &frame,
                 self.cursor(),
                 self.overlay_target.clone(),
+                self.use_intrinsic_measure,
                 slot_builder,
                 make_overlay_hit,
             )
@@ -502,6 +522,106 @@ impl RuneBridgeSurface {
     }
 }
 
+fn clipped_quad_rect(frame: &Frame, q: &Quad) -> Option<[f32; 4]> {
+    let [qx, qy, qw, qh] = q.rect;
+    if qw <= 0.0 || qh <= 0.0 {
+        return None;
+    }
+    if let Some([cx, cy, cw, ch]) = q.effective_clip(&frame.clips) {
+        let x0 = qx.max(cx);
+        let y0 = qy.max(cy);
+        let x1 = (qx + qw).min(cx + cw);
+        let y1 = (qy + qh).min(cy + ch);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        return Some([x0, y0, x1 - x0, y1 - y0]);
+    }
+    Some([qx, qy, qw, qh])
+}
+
+fn surface_layout_size(frame: &Frame, use_intrinsic_measure: bool) -> (f32, f32) {
+    if use_intrinsic_measure {
+        // Purely overlay or closed widgets report (0, 0) base bounds and reserve 0 inline space.
+        (
+            frame.header.content_w.max(0.0),
+            frame.header.content_h.max(0.0),
+        )
+    } else {
+        (frame.width.max(1.0), frame.height.max(1.0))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_overlay_layer<F, H>(
+    mut root: El,
+    key: &str,
+    frame: &Frame,
+    layout_h: f32,
+    overlay_target: Option<OverlayTarget>,
+    paint_visuals: bool,
+    mut slot_builder: F,
+    mut overlay_hit: H,
+) -> El
+where
+    F: FnMut(&NativeSlotRect) -> Option<El>,
+    H: FnMut(usize, &Quad) -> Option<El>,
+{
+    if !(frame.has_overlay() || frame.slots.iter().any(NativeSlotRect::is_overlay)) {
+        return root;
+    }
+    let mut overlay = el()
+        .key(format!("{key}-overlay-layer"))
+        .size(frame.width.max(1.0), frame.height.max(1.0));
+    if overlay_target.is_some() {
+        // Anchor portal directly at `root`'s resolved window origin `(ox, oy)` regardless
+        // of nesting/scroll offset so Blood local coordinates stay 1:1 with `root`.
+        overlay = overlay
+            .anchored(key.to_owned(), Side::Bottom, Align::Start, -layout_h)
+            .anchored_flip(false)
+            .anchored_flip_align(false)
+            .anchored_shift(false);
+    } else {
+        overlay = overlay.absolute(0.0, 0.0);
+    }
+
+    for (idx, q) in frame.quads.iter().enumerate() {
+        if q.is_overlay() {
+            if paint_visuals && let Some(node) = paint_quad(key, idx, frame, q) {
+                overlay = overlay.child(node);
+            }
+            if let Some(hit_el) = overlay_hit(idx, q) {
+                overlay = overlay.child(hit_el);
+            }
+        }
+    }
+    if paint_visuals {
+        for vec_layer in build_vector_layers(frame, &format!("{key}-vec-overlay"), true) {
+            overlay = overlay.child(vec_layer);
+        }
+        for (idx, r) in frame.runs.iter().enumerate() {
+            if r.is_overlay()
+                && let Some(node) = paint_text_run(key, idx, r, &frame.text)
+            {
+                overlay = overlay.child(node);
+            }
+        }
+    }
+    for slot in frame.slots.iter().filter(|s| s.is_overlay()) {
+        if let Some(child) = slot_builder(slot)
+            && let Some(mounted) = mount_native_slot(key, slot, child)
+        {
+            overlay = overlay.child(mounted);
+        }
+    }
+    if let Some(target) = overlay_target {
+        root = root.portal(target, overlay);
+    } else {
+        root = root.child(overlay);
+    }
+    root
+}
+
 /// Render Tier 1 offscreen Blood GPU pixels in an O(1) Rune [`El::pixels`] node,
 /// with host-owned `NativeSlot` children and full semantic accessibility overlays.
 #[must_use]
@@ -515,59 +635,80 @@ pub fn render_gpu_pixel_surface<F>(
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
 {
-    render_gpu_pixel_surface_inner(key, frame, pixels, cursor, slot_builder, |_, _| None)
+    render_gpu_pixel_surface_inner(
+        key,
+        frame,
+        pixels,
+        cursor,
+        None,
+        false,
+        slot_builder,
+        |_, _| None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_gpu_pixel_surface_inner<F, H>(
     key: &str,
     frame: &Frame,
     pixels: &Pixels,
     cursor: Cursor,
+    overlay_target: Option<OverlayTarget>,
+    use_intrinsic_measure: bool,
     mut slot_builder: F,
-    mut overlay_hit: H,
+    overlay_hit: H,
 ) -> El
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
     H: FnMut(usize, &Quad) -> Option<El>,
 {
+    let (layout_w, layout_h) = surface_layout_size(frame, use_intrinsic_measure);
     let mut root = el()
         .key(key.to_owned())
-        .size(frame.width.max(1.0), frame.height.max(1.0))
-        .clip_rounded(0.0)
+        .size(layout_w, layout_h)
         .hit()
-        .cursor(cursor)
-        .child(
+        .cursor(cursor);
+    if !use_intrinsic_measure {
+        root = root.clip_rounded(0.0);
+    }
+    if layout_w > 0.0 && layout_h > 0.0 {
+        let mut gpu_wrap = el()
+            .key(format!("{key}-gpu-pixels-wrap"))
+            .size(layout_w, layout_h)
+            .absolute(0.0, 0.0)
+            .clip_rounded(0.0)
+            .a11y_hidden();
+        gpu_wrap = gpu_wrap.child(
             el().key(format!("{key}-gpu-pixels"))
                 .size(frame.width.max(1.0), frame.height.max(1.0))
                 .absolute(0.0, 0.0)
                 .pixels(pixels)
                 .a11y_hidden(),
         );
+        root = root.child(gpu_wrap);
+    }
 
-    // Base NativeSlots beneath overlay blockers.
+    let mut has_base_slot = false;
     for slot in frame.slots.iter().filter(|s| !s.is_overlay()) {
         if let Some(child) = slot_builder(slot)
             && let Some(mounted) = mount_native_slot(key, slot, child)
         {
+            has_base_slot = true;
             root = root.child(mounted);
         }
     }
-    // Per-overlay-quad hit targets (forward clicks on Blood modals/popups over base slots).
-    for (idx, q) in frame.quads.iter().enumerate() {
-        if q.is_overlay()
-            && let Some(hit_el) = overlay_hit(idx, q)
-        {
-            root = root.child(hit_el);
-        }
-    }
-    // Overlay NativeSlots sit above overlay hit blockers.
-    for slot in frame.slots.iter().filter(|s| s.is_overlay()) {
-        if let Some(child) = slot_builder(slot)
-            && let Some(mounted) = mount_native_slot(key, slot, child)
-        {
-            root = root.child(mounted);
-        }
-    }
+
+    let paint_overlay_visuals = use_intrinsic_measure || has_base_slot;
+    root = attach_overlay_layer(
+        root,
+        key,
+        frame,
+        layout_h,
+        overlay_target,
+        paint_overlay_visuals,
+        slot_builder,
+        overlay_hit,
+    );
     root = append_a11y_nodes(root, key, frame);
     root
 }
@@ -585,9 +726,15 @@ pub fn render_bridge_frame<F>(
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
 {
-    render_bridge_frame_inner(key, frame, cursor, overlay_target, slot_builder, |_, _| {
-        None
-    })
+    render_bridge_frame_inner(
+        key,
+        frame,
+        cursor,
+        overlay_target,
+        false,
+        slot_builder,
+        |_, _| None,
+    )
 }
 
 fn render_bridge_frame_inner<F, H>(
@@ -595,19 +742,23 @@ fn render_bridge_frame_inner<F, H>(
     frame: &Frame,
     cursor: Cursor,
     overlay_target: Option<OverlayTarget>,
+    use_intrinsic_measure: bool,
     mut slot_builder: F,
-    mut overlay_hit: H,
+    overlay_hit: H,
 ) -> El
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
     H: FnMut(usize, &Quad) -> Option<El>,
 {
+    let (layout_w, layout_h) = surface_layout_size(frame, use_intrinsic_measure);
     let mut root = el()
         .key(key.to_owned())
-        .size(frame.width.max(1.0), frame.height.max(1.0))
-        .clip_rounded(0.0)
+        .size(layout_w, layout_h)
         .hit()
         .cursor(cursor);
+    if !use_intrinsic_measure {
+        root = root.clip_rounded(0.0);
+    }
 
     // Base pass: quads, clipped vector tris/strokes, text runs, base NativeSlots.
     for (idx, q) in frame.quads.iter().enumerate() {
@@ -635,45 +786,18 @@ where
         }
     }
 
-    // Overlay pass: either mounted inside a window-root `El::portal` or inline.
-    if frame.has_overlay() {
-        let mut overlay = el()
-            .key(format!("{key}-overlay-layer"))
-            .size(frame.width.max(1.0), frame.height.max(1.0))
-            .absolute(0.0, 0.0);
-        for (idx, q) in frame.quads.iter().enumerate() {
-            if q.is_overlay() {
-                if let Some(node) = paint_quad(key, idx, frame, q) {
-                    overlay = overlay.child(node);
-                }
-                if let Some(hit_el) = overlay_hit(idx, q) {
-                    overlay = overlay.child(hit_el);
-                }
-            }
-        }
-        for vec_layer in build_vector_layers(frame, &format!("{key}-vec-overlay"), true) {
-            overlay = overlay.child(vec_layer);
-        }
-        for (idx, r) in frame.runs.iter().enumerate() {
-            if r.is_overlay()
-                && let Some(node) = paint_text_run(key, idx, r, &frame.text)
-            {
-                overlay = overlay.child(node);
-            }
-        }
-        for slot in frame.slots.iter().filter(|s| s.is_overlay()) {
-            if let Some(child) = slot_builder(slot)
-                && let Some(mounted) = mount_native_slot(key, slot, child)
-            {
-                overlay = overlay.child(mounted);
-            }
-        }
-        if let Some(target) = overlay_target {
-            root = root.portal(target, overlay);
-        } else {
-            root = root.child(overlay);
-        }
-    }
+    // Overlay pass: mounted via anchored `El::portal` at `root`'s resolved window origin `(ox, oy)`
+    // or inline when no `OverlayTarget` is attached.
+    root = attach_overlay_layer(
+        root,
+        key,
+        frame,
+        layout_h,
+        overlay_target,
+        true,
+        slot_builder,
+        overlay_hit,
+    );
 
     root = append_a11y_nodes(root, key, frame);
     root

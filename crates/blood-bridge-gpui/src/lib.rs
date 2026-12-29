@@ -638,7 +638,8 @@ impl Render for BloodBridgeView {
         };
         let (measured_w, measured_h) = if self.use_intrinsic_measure {
             let (cw, ch) = self.session.measure();
-            (cw.max(1.0), ch.max(1.0))
+            // Overlay-only or closed widgets report (0, 0) base bounds and take zero inline space.
+            (cw.max(0.0), ch.max(0.0))
         } else {
             (frame.width.max(1.0), frame.height.max(1.0))
         };
@@ -697,14 +698,22 @@ impl Render for BloodBridgeView {
                 .w(px(frame.width.max(1.0)))
                 .h(px(frame.height.max(1.0)));
 
-            // In Tier 2 (or in Tier 1 when base NativeSlots exist beneath an overlay), paint
-            // the overlay primitives above base NativeSlots so modals never punch through.
-            if gpu_image.is_none() || frame.slots.iter().any(|s| !s.is_overlay()) {
+            // Paint overlays inside `deferred` in Tier 2, in Tier 1 when base NativeSlots sit
+            // beneath the overlay, OR in Tier 1 under `use_intrinsic_measure` (where base paint
+            // is clipped to the compact inline box and overlays must paint unclipped at window root).
+            let need_deferred_paint = gpu_image.is_none()
+                || self.use_intrinsic_measure
+                || frame.slots.iter().any(|s| !s.is_overlay());
+            if need_deferred_paint {
                 let overlay_paint = BloodBridgePaintElement {
                     entity: entity.clone(),
                     focus: focus.clone(),
                     frame: Arc::clone(&frame),
-                    gpu_image: None,
+                    gpu_image: if self.use_intrinsic_measure {
+                        gpu_image.clone()
+                    } else {
+                        None
+                    },
                     cursor,
                     intrinsic_size: size(px(frame.width.max(1.0)), px(frame.height.max(1.0))),
                     use_intrinsic_measure: false,
@@ -713,21 +722,31 @@ impl Render for BloodBridgeView {
                 overlay_wrap = overlay_wrap.child(overlay_paint);
             }
 
-            // Per-overlay-quad hit targets forward pointer & scroll events into Blood and stop
-            // propagation so underlying base NativeSlots never receive clicks through overlays.
+            // Clipped per-overlay-quad hit targets forward left/right pointer & scroll events
+            // into Blood and stop propagation so underlying base NativeSlots never receive clicks.
             for q in &frame.quads {
-                if !q.is_overlay() || q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
+                if !q.is_overlay() {
                     continue;
                 }
+                let Some([qx, qy, qw, qh]) = clipped_quad_rect(&frame, q) else {
+                    continue;
+                };
                 overlay_wrap = overlay_wrap.child(
                     div()
                         .absolute()
-                        .left(px(q.rect[0]))
-                        .top(px(q.rect[1]))
-                        .w(px(q.rect[2]))
-                        .h(px(q.rect[3]))
+                        .left(px(qx))
+                        .top(px(qy))
+                        .w(px(qw))
+                        .h(px(qh))
                         .on_mouse_down(
                             MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.on_mouse_down(ev, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
                             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.on_mouse_down(ev, window, cx);
@@ -739,6 +758,13 @@ impl Render for BloodBridgeView {
                         }))
                         .on_mouse_up(
                             MouseButton::Left,
+                            cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.on_mouse_up(ev, window, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Right,
                             cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.on_mouse_up(ev, window, cx);
@@ -864,25 +890,35 @@ impl Element for BloodBridgePaintElement {
         }
         if !self.overlay_only {
             // Window-level pointer capture so drag/release outside bounds or over a NativeSlot
-            // always delivers PointerMove / PointerUp to Blood and never sticks capture.
+            // always delivers PointerMove / PointerUp to Blood once without bubbling duplicates.
             let weak_move = self.entity.downgrade();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
+                    let mut handled = false;
                     let _ = weak_move.update(cx, |this, cx| {
                         if this.pointer_captured {
                             this.on_mouse_move(ev, window, cx);
+                            handled = true;
                         }
                     });
+                    if handled {
+                        cx.stop_propagation();
+                    }
                 }
             });
             let weak_up = self.entity.downgrade();
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
+                    let mut handled = false;
                     let _ = weak_up.update(cx, |this, cx| {
                         if this.pointer_captured {
                             this.on_mouse_up(ev, window, cx);
+                            handled = true;
                         }
                     });
+                    if handled {
+                        cx.stop_propagation();
+                    }
                 }
             });
             window.handle_input(
@@ -901,20 +937,66 @@ impl Element for BloodBridgePaintElement {
                     px(self.frame.height.max(1.0)),
                 ),
             );
-            let _ = window.paint_image(
-                bounds,
-                image_bounds,
-                Corners::default(),
-                Arc::clone(img),
-                0,
-                false,
-            );
+            if self.overlay_only {
+                // Sample each clipped overlay quad sub-rect directly from the full Tier 1 GPU
+                // framebuffer inside `gpui::deferred` so overlays paint pixel-exact without
+                // clipping to the compact inline base box or occluding siblings.
+                for q in &self.frame.quads {
+                    if !q.is_overlay() {
+                        continue;
+                    }
+                    let Some([qx, qy, qw, qh]) = clipped_quad_rect(&self.frame, q) else {
+                        continue;
+                    };
+                    let sub_bounds = gpui::bounds(
+                        point(bounds.origin.x + px(qx), bounds.origin.y + px(qy)),
+                        size(px(qw), px(qh)),
+                    );
+                    let _ = window.paint_image(
+                        sub_bounds,
+                        image_bounds,
+                        Corners::default(),
+                        Arc::clone(img),
+                        0,
+                        false,
+                    );
+                }
+                return;
+            }
+            if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
+                let _ = window.paint_image(
+                    bounds,
+                    image_bounds,
+                    Corners::default(),
+                    Arc::clone(img),
+                    0,
+                    false,
+                );
+            }
             return;
         }
 
         // Tier 2: Native GPUI vector painting.
         paint_frame_layer(bounds.origin, &self.frame, self.overlay_only, window, cx);
     }
+}
+
+fn clipped_quad_rect(frame: &Frame, q: &Quad) -> Option<[f32; 4]> {
+    let [qx, qy, qw, qh] = q.rect;
+    if qw <= 0.0 || qh <= 0.0 {
+        return None;
+    }
+    if let Some([cx, cy, cw, ch]) = q.effective_clip(&frame.clips) {
+        let x0 = qx.max(cx);
+        let y0 = qy.max(cy);
+        let x1 = (qx + qw).min(cx + cw);
+        let y1 = (qy + qh).min(cy + ch);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        return Some([x0, y0, x1 - x0, y1 - y0]);
+    }
+    Some([qx, qy, qw, qh])
 }
 
 /// Paint a standalone Tier 2 POD [`Frame`] onto a GPUI [`canvas`] element.

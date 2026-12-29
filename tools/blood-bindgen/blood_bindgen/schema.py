@@ -210,7 +210,7 @@ class BridgeSchema:
         return self.copy_layout(type_expr) is not None
 
     def is_blood_copy_struct(self, fields: tuple[FieldDef, ...]) -> bool:
-        """Apply Blood `@derive(Copy)` iff all fields are Copy and aligned size <= 48B."""
+        """Apply Blood `@derive(Copy)` iff all fields are Copy and aligned size <= 128B."""
         lay = self.fields_copy_layout(fields)
         return lay is not None and lay[0] <= BLOOD_COPY_MAX_BYTES
 
@@ -285,9 +285,15 @@ def _validate_field_default(schema: BridgeSchema, owner: str, f: FieldDef) -> No
 
 
 def load_blood_map_from_cli(
-    blood_exe: str, blood_dir: Path, paths: tuple[str, ...] = ()
+    blood_exe: str,
+    blood_dir: Path,
+    paths: tuple[str, ...] = (),
+    blood_db: Path | None = None,
 ) -> dict[str, Any]:
-    cmd = [blood_exe, "--json", "map", "--sig", "--docs", *paths]
+    cmd = [blood_exe]
+    if blood_db is not None:
+        cmd.extend(["--db", str(blood_db)])
+    cmd.extend(["--json", "map", "--sig", "--docs", *paths])
     proc = subprocess.run(
         cmd,
         cwd=str(blood_dir),
@@ -297,8 +303,9 @@ def load_blood_map_from_cli(
         check=False,
     )
     if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
         raise RuntimeError(
-            f"blood --json map failed ({proc.returncode}): {proc.stderr.strip()}"
+            f"blood --json map failed ({proc.returncode}): {detail}"
         )
     return json.loads(proc.stdout)
 

@@ -212,22 +212,15 @@ def _emit_struct_rust(
     if not can_derive_default:
         lines.append(f"impl Default for {name} {{")
         lines.append("    fn default() -> Self {")
-        if len(fields) == 1:
-            f0 = fields[0]
-            dflt = _rust_default(schema, f0)
-            body = f"{f0.name}: {dflt}"
-            # Match rustfmt's `struct_lit_width = 18` single-line heuristic for simple literals.
-            is_simple = "(" not in dflt and "::" not in dflt and '"' not in dflt
-            if is_simple and len(body) + 4 <= 18:
-                lines.append(f"        Self {{ {body} }}")
-            else:
-                lines.append("        Self {")
-                lines.append(f"            {body},")
-                lines.append("        }")
+        pairs = [(f.name, _rust_default(schema, f)) for f in fields]
+        body = ", ".join(f"{k}: {v}" for k, v in pairs)
+        all_simple = all("(" not in v and "::" not in v and '"' not in v for _, v in pairs)
+        if all_simple and len(body) <= 18:
+            lines.append(f"        Self {{ {body} }}")
         else:
             lines.append("        Self {")
-            for f in fields:
-                lines.append(f"            {f.name}: {_rust_default(schema, f)},")
+            for k, v in pairs:
+                lines.append(f"            {k}: {v},")
             lines.append("        }")
         lines.append("    }")
         lines.append("}")
@@ -235,37 +228,38 @@ def _emit_struct_rust(
 
     lines.append(f"impl {name} {{")
     lines.append("    /// Encode into a little-endian [`blood_bridge::BinWriter`].")
-    lines.append("    pub fn encode(&self, w: &mut blood_bridge::BinWriter) {")
+    lines.append("    pub fn encode(&self, bin_w: &mut blood_bridge::BinWriter) {")
     if not fields:
-        lines.append("        let _ = w;")
+        lines.append("        let _ = bin_w;")
     for f in fields:
         lines.extend(
-            _emit_rust_encode_expr(schema, f.type_expr, f"self.{f.name}", "w", "        ", by_ref=False)
+            _emit_rust_encode_expr(
+                schema, f.type_expr, f"self.{f.name}", "bin_w", "        ", by_ref=False
+            )
         )
     lines.append("    }")
     lines.append("")
     lines.append("    /// Encode to a freshly allocated byte vector.")
     lines.append("    #[must_use]")
     lines.append("    pub fn to_bytes(&self) -> Vec<u8> {")
-    lines.append("        let mut w = blood_bridge::BinWriter::new();")
-    lines.append("        self.encode(&mut w);")
-    lines.append("        w.into_bytes()")
+    lines.append("        let mut bin_w = blood_bridge::BinWriter::new();")
+    lines.append("        self.encode(&mut bin_w);")
+    lines.append("        bin_w.into_bytes()")
     lines.append("    }")
     lines.append("")
     lines.append("    /// Decode from a little-endian [`blood_bridge::BinReader`].")
     lines.append("    #[must_use]")
-    lines.append("    pub fn decode(r: &mut blood_bridge::BinReader<'_>) -> Option<Self> {")
+    lines.append("    pub fn decode(bin_r: &mut blood_bridge::BinReader<'_>) -> Option<Self> {")
     if not fields:
-        lines.append("        let _ = r;")
+        lines.append("        let _ = bin_r;")
         lines.append("        Some(Self {})")
     else:
         for f in fields:
-            dec = _emit_rust_decode_opt_expr(schema, f.type_expr, "r")
+            dec = _emit_rust_decode_opt_expr(schema, f.type_expr, "bin_r")
             stmt = f"        let {f.name} = {dec}?;"
             if len(stmt) <= 100:
                 lines.append(stmt)
             else:
-                # Wrap nested read_vec/read_opt calls cleanly for rustfmt.
                 lines.append(f"        let {f.name} =")
                 lines.append(f"            {dec}?;")
         field_names = ", ".join(f.name for f in fields)
@@ -281,9 +275,9 @@ def _emit_struct_rust(
     lines.append("    /// Decode directly from a complete byte slice (rejecting trailing bytes).")
     lines.append("    #[must_use]")
     lines.append("    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {")
-    lines.append("        let mut r = blood_bridge::BinReader::new(bytes);")
-    lines.append("        let out = Self::decode(&mut r)?;")
-    lines.append("        r.is_eof().then_some(out)")
+    lines.append("        let mut bin_r = blood_bridge::BinReader::new(bytes);")
+    lines.append("        let out = Self::decode(&mut bin_r)?;")
+    lines.append("        bin_r.is_eof().then_some(out)")
     lines.append("    }")
     lines.append("}")
     lines.append("")

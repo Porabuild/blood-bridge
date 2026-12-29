@@ -17,6 +17,8 @@ namespace blood.bridge
 
 pub const BWT1_MAGIC: u32 = 0x42575431u32
 pub const BWT1_VERSION: u16 = 1u16
+/// Tree envelope flag: unconditionally overwrite persistent Blood widget state with committed host props.
+pub const TREE_FLAG_FORCE_PROPS: u16 = 1u16
 pub const OP_COMMIT_TREE: u32 = 0x42570001u32
 pub const ROOT_PARENT: u32 = 0xFFFFFFFFu32
 
