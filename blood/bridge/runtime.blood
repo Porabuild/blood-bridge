@@ -709,10 +709,90 @@ pub fn BridgeHost.step_gpu<A, Msg: std.Clone + std.Storable>(
                 if taken is .Some(sh) {
                     let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
                     if (sh.core.theme is .Dark) != host.dark {
-                        let _ = sh.set_theme(theme)
+                        if !sh.set_theme(theme) {
+                            sh.core.theme = theme
+                        }
                     }
                     host.surface.win.invalidate()
                     let fk = host.surface.win.step_host_with(app, mut sh, draw)
+                    let active = !(fk is .Idle)
+                    if active || host.gpu_dirty {
+                        let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
+                        let count = host.gpu_bgra.len()
+                        if count > 0u64 {
+                            let buf = host.gpu_bgra.items.slice_mut(0u64, count)
+                            let n = sh.read_pixels(mut buf)
+                            if n == count {
+                                host.gpu_dirty = false
+                                host.pixel_seq += 1u32
+                            }
+                        }
+                    }
+                    host.gpu_win = .Some(move sh)
+                }
+            }
+            gpu_ready = !host.gpu_dirty && host.gpu_bgra.len() > 0u64
+        }
+    } else if host.gpu_win.is_some() {
+        host.close_gpu()
+    }
+    build_header(mut host, hdr, gpu_ready)
+}
+
+/// Step the surface with distinct POD/measure (`draw_pod`) and Tier 1 GPU (`draw_gpu`)
+/// view callbacks so Mode B widget hosts can paint an opaque theme canvas on the
+/// headless GPU render target without affecting POD `measure()`.
+@inline
+pub fn BridgeHost.step_gpu_split<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw_pod: |A, mut ui.View<Msg>| -> () from { draw_pod },
+    draw_gpu: |A, mut ui.View<Msg>| -> () from { draw_gpu },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> BridgeHeader needs { ui.WindowHost } {
+    host.last_now_ns = now_ns
+    host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
+    let prev_pres = host.surface.shell.core.presented
+    let hdr = if kind == ui.engine.EV_RESIZE {
+        host.width = clamp_dim(a.to_f32() / 16.0, host.width)
+        host.height = clamp_dim(b.to_f32() / 16.0, host.height)
+        host.pending_resize = false
+        host.gpu_dirty = true
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on)
+    } else if host.pending_resize {
+        host.pending_resize = false
+        let rh = host.surface.step_with(
+            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
+            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw_pod, on,
+        )
+        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on) }
+    } else {
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on)
+    }
+    if host.surface.win.clipboard_dirty {
+        host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
+        host.surface.win.clipboard_dirty = false
+    }
+    let gpu_ready = false
+    if host.tier == TIER_GPU_PIXELS && !hdr.quit {
+        if ensure_gpu_window(mut host) {
+            let changed = host.gpu_dirty || host.surface.shell.core.presented != prev_pres || kind != 0u32
+            if changed {
+                let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
+                if taken is .Some(sh) {
+                    let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
+                    if (sh.core.theme is .Dark) != host.dark {
+                        if !sh.set_theme(theme) {
+                            sh.core.theme = theme
+                        }
+                    }
+                    host.surface.win.invalidate()
+                    let fk = host.surface.win.step_host_with(app, mut sh, draw_gpu)
                     let active = !(fk is .Idle)
                     if active || host.gpu_dirty {
                         let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
