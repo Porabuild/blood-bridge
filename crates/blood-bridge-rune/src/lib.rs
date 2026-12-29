@@ -19,16 +19,17 @@ pub use blood_bridge::{
     PixelFrame, RenderTier, Wakeup,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 use std::time::Duration;
 
 use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
-use blood_bridge::{Quad, TextRun, keys, unpremul_linear};
+use blood_bridge::{ClipRect, Quad, TextRun, keys, linear_premul_to_rune_srgb_blend};
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, KeyEvent, Mods, OverlayTarget, Phase, Pixels,
-    PointerEvent, Shape, Side, TextStyle, Tx, WakeKey, WheelEvent, canvas, el, text,
+    Align, ClipboardContent, Color, Cursor, Drag, El, Family, Key, KeyEvent, LineCap, Mods,
+    OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, TextEdit, TextStyle, Tx, WakeKey,
+    WheelEvent, canvas, el, text, text_input,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -44,6 +45,10 @@ pub const fn blood_cursor_to_rune(cursor: CursorKind) -> Cursor {
 }
 
 /// Convert Rune [`Mods`] into Blood's `keys::MOD_*` bitmask (`ui.engine.mac_mods`).
+///
+/// On non-macOS platforms Blood's native hosts map physical `Ctrl` (`mods.cmd` / `mods.ctrl`)
+/// exclusively to `MOD_SUPER` (`ui.Mods.cmd = true, ctrl = false`) and `Logo` to `MOD_CTRL`,
+/// because Blood's `ui.edit_key` requires `mods.cmd && !mods.ctrl`.
 #[must_use]
 pub const fn rune_mods_to_blood(mods: Mods) -> u32 {
     let mut out = 0u32;
@@ -53,19 +58,21 @@ pub const fn rune_mods_to_blood(mods: Mods) -> u32 {
     if mods.alt {
         out |= keys::MOD_ALT;
     }
-    if mods.ctrl {
-        out |= keys::MOD_CTRL;
-    }
-    if mods.logo {
-        out |= keys::MOD_SUPER;
-    }
-    if mods.cmd && !mods.ctrl && !mods.logo {
-        #[cfg(target_os = "macos")]
-        {
+    #[cfg(target_os = "macos")]
+    {
+        if mods.ctrl {
+            out |= keys::MOD_CTRL;
+        }
+        if mods.logo || mods.cmd {
             out |= keys::MOD_SUPER;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if mods.ctrl || mods.cmd {
+            out |= keys::MOD_SUPER;
+        }
+        if mods.logo {
             out |= keys::MOD_CTRL;
         }
     }
@@ -96,21 +103,7 @@ pub fn rune_key_events_to_blood(ev: &KeyEvent) -> Vec<(u32, u32)> {
             vec![(keys::KEY_F1 + u32::from(*n - 1), mods)]
         }
         Key::Text(s) => s.chars().map(|ch| (ch as u32, mods)).collect(),
-        Key::Command(c) => {
-            let cmd_mods = if mods == 0 {
-                #[cfg(target_os = "macos")]
-                {
-                    keys::MOD_SUPER
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    keys::MOD_CTRL
-                }
-            } else {
-                mods
-            };
-            vec![(*c as u32, cmd_mods)]
-        }
+        Key::Command(c) => vec![(*c as u32, mods | keys::MOD_SUPER)],
         _ => Vec::new(),
     }
 }
@@ -144,6 +137,7 @@ pub struct RuneBridgeSurface {
     use_intrinsic_measure: bool,
     clipboard_mirror: Option<String>,
     last_now_ns: u64,
+    pending_events: Vec<BridgeEvent>,
 }
 
 impl RuneBridgeSurface {
@@ -159,6 +153,7 @@ impl RuneBridgeSurface {
             use_intrinsic_measure: false,
             clipboard_mirror: None,
             last_now_ns: 1_000_000,
+            pending_events: Vec::new(),
         };
         this.sync_pixels_handle();
         this
@@ -230,6 +225,52 @@ impl RuneBridgeSurface {
     #[must_use]
     pub fn last_clipboard_write(&self) -> Option<&str> {
         self.clipboard_mirror.as_deref()
+    }
+
+    /// Drain all queued [`BridgeEvent`]s captured from [`Self::view_interactive`] /
+    /// [`attach_bridge_input`] handlers plus any unread events still buffered in Blood's outbox.
+    pub fn drain_events(&mut self) -> Vec<BridgeEvent> {
+        let mut out = std::mem::take(&mut self.pending_events);
+        out.extend(self.session.drain_events());
+        out
+    }
+
+    fn queue_interactive_events(&mut self, events: Vec<BridgeEvent>, tx: &mut Tx) {
+        if !events.is_empty() {
+            self.pending_events.extend(events);
+            tx.wake_after_key(self.wake_key, Duration::from_millis(1));
+        }
+    }
+
+    fn dispatch_interactive_input(&mut self, now_ns: u64, input: &BloodInput, tx: &mut Tx) {
+        if let Ok(events) = self.dispatch_input(now_ns, input, Some(tx)) {
+            self.queue_interactive_events(events, tx);
+        }
+    }
+
+    fn handle_interactive_pointer(
+        &mut self,
+        now_ns: u64,
+        ev: &PointerEvent,
+        mods: u32,
+        is_down: Option<bool>,
+        tx: &mut Tx,
+    ) {
+        if let Ok(events) = self.handle_pointer(now_ns, ev, mods, is_down, Some(tx)) {
+            self.queue_interactive_events(events, tx);
+        }
+    }
+
+    fn handle_interactive_wheel(&mut self, now_ns: u64, ev: &WheelEvent, tx: &mut Tx) {
+        if let Ok(events) = self.handle_wheel(now_ns, ev, Some(tx)) {
+            self.queue_interactive_events(events, tx);
+        }
+    }
+
+    fn handle_interactive_key(&mut self, now_ns: u64, ev: &KeyEvent, tx: &mut Tx) {
+        if let Ok(events) = self.handle_key(now_ns, ev, Some(tx)) {
+            self.queue_interactive_events(events, tx);
+        }
     }
 
     /// Reconfigure appearance, scale, render tier, or module payload and sync host state.
@@ -330,8 +371,8 @@ impl RuneBridgeSurface {
         tx: Option<&mut Tx>,
     ) -> Result<Vec<BridgeEvent>, blood_bridge::BridgeError> {
         let input = BloodInput::Scroll {
-            dx: -ev.dx,
-            dy: -ev.dy,
+            dx: ev.dx,
+            dy: ev.dy,
             mods: rune_mods_to_blood(ev.mods),
         };
         self.dispatch_input(now_ns, &input, tx)
@@ -347,7 +388,11 @@ impl RuneBridgeSurface {
         let mut all = Vec::new();
         let pairs = rune_key_events_to_blood(ev);
         let mut t = now_ns;
-        let is_text = matches!(&ev.key, Key::Text(_));
+        let is_text = matches!(&ev.key, Key::Text(_))
+            && !ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.logo
+            && !ev.mods.alt;
         let mut tx = tx;
         for (code, mods) in pairs {
             let input = if is_text {
@@ -419,14 +464,14 @@ impl RuneBridgeSurface {
                     .on_press(|_: &mut S| {})
                     .on_pointer_move_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
                         let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                        let _ = get_surface(s).dispatch_input(
+                        get_surface(s).dispatch_interactive_input(
                             now_ns,
                             &BloodInput::PointerMove {
                                 x: qx + ev.x,
                                 y: qy + ev.y,
                                 mods: 0,
                             },
-                            Some(tx),
+                            tx,
                         );
                     })
                     .on_drag(move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
@@ -454,11 +499,11 @@ impl RuneBridgeSurface {
                                 mods,
                             },
                         };
-                        let _ = get_surface(s).dispatch_input(now_ns, &input, Some(tx));
+                        get_surface(s).dispatch_interactive_input(now_ns, &input, tx);
                     })
                     .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| {
                         let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                        let _ = get_surface(s).handle_wheel(now_ns, &ev, Some(tx));
+                        get_surface(s).handle_interactive_wheel(now_ns, &ev, tx);
                         true
                     }),
             )
@@ -488,18 +533,27 @@ impl RuneBridgeSurface {
                 make_overlay_hit,
             )
         };
-        attach_bridge_input(base, get_surface)
+        attach_bridge_input_keyed(base, Some(key.to_owned()), get_surface)
     }
 
-    fn sync_after_step(&mut self, now_ns: u64, tx: Option<&mut Tx>) {
+    fn sync_after_step(&mut self, now_ns: u64, mut tx: Option<&mut Tx>) {
         self.sync_pixels_handle();
         if self.session.header().clipboard_dirty()
             && let Ok(Some(copied)) = self.session.take_clipboard()
         {
+            if let Some(tx) = tx.as_deref_mut() {
+                tx.copy(copied.clone());
+            }
             self.clipboard_mirror = Some(copied);
         }
         if let Some(tx) = tx {
-            apply_wakeup_to_tx(tx, self.wake_key, now_ns, self.session.wakeup());
+            let wakeup = if !self.pending_events.is_empty() && self.session.wakeup() == Wakeup::Idle
+            {
+                Wakeup::Now
+            } else {
+                self.session.wakeup()
+            };
+            apply_wakeup_to_tx(tx, self.wake_key, now_ns, wakeup);
         }
     }
 
@@ -552,7 +606,10 @@ fn surface_layout_size(frame: &Frame, use_intrinsic_measure: bool) -> (f32, f32)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal overlay layer builder forwards surface layout, portal target, and render/hit callbacks"
+)]
 fn attach_overlay_layer<F, H>(
     mut root: El,
     key: &str,
@@ -585,26 +642,36 @@ where
         overlay = overlay.absolute(0.0, 0.0);
     }
 
-    for (idx, q) in frame.quads.iter().enumerate() {
-        if q.is_overlay() {
-            if paint_visuals && let Some(node) = paint_quad(key, idx, frame, q) {
-                overlay = overlay.child(node);
+    if paint_visuals {
+        for band in collect_draw_bands(frame, true) {
+            for (idx, q) in frame.quads.iter().enumerate() {
+                if q.is_overlay()
+                    && q.draw_band() == band
+                    && let Some(node) = paint_quad(key, idx, frame, q)
+                {
+                    overlay = overlay.child(node);
+                }
             }
-            if let Some(hit_el) = overlay_hit(idx, q) {
-                overlay = overlay.child(hit_el);
+            for vec_layer in
+                build_vector_layers(frame, &format!("{key}-vec-overlay-b{band}"), true, band)
+            {
+                overlay = overlay.child(vec_layer);
+            }
+            for (idx, r) in frame.runs.iter().enumerate() {
+                if r.is_overlay()
+                    && r.draw_band() == band
+                    && let Some(node) = paint_text_run(key, idx, r, &frame.text)
+                {
+                    overlay = overlay.child(node);
+                }
             }
         }
     }
-    if paint_visuals {
-        for vec_layer in build_vector_layers(frame, &format!("{key}-vec-overlay"), true) {
-            overlay = overlay.child(vec_layer);
-        }
-        for (idx, r) in frame.runs.iter().enumerate() {
-            if r.is_overlay()
-                && let Some(node) = paint_text_run(key, idx, r, &frame.text)
-            {
-                overlay = overlay.child(node);
-            }
+    for (idx, q) in frame.quads.iter().enumerate() {
+        if q.is_overlay()
+            && let Some(hit_el) = overlay_hit(idx, q)
+        {
+            overlay = overlay.child(hit_el);
         }
     }
     for slot in frame.slots.iter().filter(|s| s.is_overlay()) {
@@ -647,7 +714,10 @@ where
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Tier 1 GPU surface builder threads portal, measure, slot, and overlay-hit config"
+)]
 fn render_gpu_pixel_surface_inner<F, H>(
     key: &str,
     frame: &Frame,
@@ -760,22 +830,27 @@ where
         root = root.clip_rounded(0.0);
     }
 
-    // Base pass: quads, clipped vector tris/strokes, text runs, base NativeSlots.
-    for (idx, q) in frame.quads.iter().enumerate() {
-        if !q.is_overlay()
-            && let Some(node) = paint_quad(key, idx, frame, q)
-        {
-            root = root.child(node);
+    // Base pass: paint quads, clipped vector tris/strokes, and text runs in Blood draw-band order, then base NativeSlots.
+    for band in collect_draw_bands(frame, false) {
+        for (idx, q) in frame.quads.iter().enumerate() {
+            if !q.is_overlay()
+                && q.draw_band() == band
+                && let Some(node) = paint_quad(key, idx, frame, q)
+            {
+                root = root.child(node);
+            }
         }
-    }
-    for vec_layer in build_vector_layers(frame, &format!("{key}-vec-base"), false) {
-        root = root.child(vec_layer);
-    }
-    for (idx, r) in frame.runs.iter().enumerate() {
-        if !r.is_overlay()
-            && let Some(node) = paint_text_run(key, idx, r, &frame.text)
+        for vec_layer in build_vector_layers(frame, &format!("{key}-vec-base-b{band}"), false, band)
         {
-            root = root.child(node);
+            root = root.child(vec_layer);
+        }
+        for (idx, r) in frame.runs.iter().enumerate() {
+            if !r.is_overlay()
+                && r.draw_band() == band
+                && let Some(node) = paint_text_run(key, idx, r, &frame.text)
+            {
+                root = root.child(node);
+            }
         }
     }
     for slot in frame.slots.iter().filter(|s| !s.is_overlay()) {
@@ -822,17 +897,30 @@ fn a11y_role_name(role: u32) -> &'static str {
 }
 
 fn append_a11y_nodes(mut root: El, key: &str, frame: &Frame) -> El {
+    let empty_edit = TextEdit::new("");
     for (idx, a) in frame.a11y.iter().enumerate() {
         if a.rect[2] <= 0.0 || a.rect[3] <= 0.0 {
             continue;
         }
         let label = a.label(&frame.names);
         let value = a.value(&frame.names);
-        let mut target = el()
-            .key(format!("{key}-a11y-{idx}"))
-            .size(a.rect[2], a.rect[3])
-            .absolute(a.rect[0], a.rect[1])
-            .role(a11y_role_name(a.role));
+        // For Blood textboxes (`role == 8`), use Rune's delegated text proxy (`text_input` +
+        // `a11y_text_actions`) so AccessKit advertises `Role::TextInput` without registering an
+        // opaque pointer hit-target that would swallow mouse clicks meant for Blood.
+        let mut target = if a.role == 8 {
+            text_input(&empty_edit, TextStyle::new(1.0, 400.0))
+                .key(format!("{key}-a11y-{idx}"))
+                .size(a.rect[2], a.rect[3])
+                .absolute(a.rect[0], a.rect[1])
+                .color(Color::TRANSPARENT)
+                .focusable(false)
+                .a11y_text_actions(&[rune::a11y::Action::SetValue])
+        } else {
+            el().key(format!("{key}-a11y-{idx}"))
+                .size(a.rect[2], a.rect[3])
+                .absolute(a.rect[0], a.rect[1])
+                .role(a11y_role_name(a.role))
+        };
         if !label.is_empty() {
             target = target.label(label.to_owned());
         }
@@ -853,28 +941,50 @@ fn append_a11y_nodes(mut root: El, key: &str, frame: &Frame) -> El {
     root
 }
 
-/// Wire standard pointer, wheel, drag, and keyboard handlers from a Rune [`El`]
+/// Wire standard pointer, wheel, drag, clipboard, and keyboard handlers from a Rune [`El`]
 /// into a state-held [`RuneBridgeSurface`].
 pub fn attach_bridge_input<S: 'static>(
     surface_el: El,
+    get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
+) -> El {
+    attach_bridge_input_keyed(surface_el, None, get_surface)
+}
+
+fn is_rune_paste_shortcut(ev: &KeyEvent) -> bool {
+    let has_cmd = ev.mods.ctrl || ev.mods.cmd || ev.mods.logo;
+    match &ev.key {
+        Key::Command('v' | 'V') => true,
+        Key::Text(s) if has_cmd && s.eq_ignore_ascii_case("v") => true,
+        _ => false,
+    }
+}
+
+fn attach_bridge_input_keyed<S: 'static>(
+    surface_el: El,
+    focus_key: Option<String>,
     get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
 ) -> El {
     surface_el
         .focusable(true)
         .on_pointer_move_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
             let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            let _ = get_surface(s).handle_pointer(now_ns, &ev, 0, None, Some(tx));
+            get_surface(s).handle_interactive_pointer(now_ns, &ev, 0, None, tx);
         })
         .on_drag(move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
             let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
             let mods = rune_mods_to_blood(drag.press_mods);
             let input = match drag.phase {
-                Phase::Down => BloodInput::PointerDown {
-                    x: drag.x,
-                    y: drag.y,
-                    button: keys::BUTTON_LEFT,
-                    mods,
-                },
+                Phase::Down => {
+                    if let Some(fk) = &focus_key {
+                        tx.focus(fk.clone(), false);
+                    }
+                    BloodInput::PointerDown {
+                        x: drag.x,
+                        y: drag.y,
+                        button: keys::BUTTON_LEFT,
+                        mods,
+                    }
+                }
                 Phase::Move => BloodInput::PointerMove {
                     x: drag.x,
                     y: drag.y,
@@ -887,16 +997,45 @@ pub fn attach_bridge_input<S: 'static>(
                     mods,
                 },
             };
-            let _ = get_surface(s).dispatch_input(now_ns, &input, Some(tx));
+            get_surface(s).dispatch_interactive_input(now_ns, &input, tx);
         })
         .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| {
             let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            let _ = get_surface(s).handle_wheel(now_ns, &ev, Some(tx));
+            get_surface(s).handle_interactive_wheel(now_ns, &ev, tx);
             true
+        })
+        .on_paste(move |s: &mut S, pasted: &str, tx: &mut Tx| {
+            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
+            let surf = get_surface(s);
+            let _ = surf.session_mut().set_clipboard(pasted);
+            surf.dispatch_interactive_input(
+                now_ns,
+                &BloodInput::Key {
+                    code: u32::from(b'v'),
+                    mods: keys::MOD_SUPER,
+                },
+                tx,
+            );
         })
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
             let surf = get_surface(s);
+            if is_rune_paste_shortcut(ev) {
+                tx.read_clipboard(move |s: &mut S, content: &ClipboardContent, tx: &mut Tx| {
+                    let cb_now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
+                    let surf = get_surface(s);
+                    let _ = surf.session_mut().set_clipboard(content.text());
+                    surf.dispatch_interactive_input(
+                        cb_now_ns,
+                        &BloodInput::Key {
+                            code: u32::from(b'v'),
+                            mods: keys::MOD_SUPER,
+                        },
+                        tx,
+                    );
+                });
+                return true;
+            }
             let mapped = rune_key_events_to_blood(ev);
             if mapped.is_empty() {
                 return false;
@@ -905,9 +1044,34 @@ pub fn attach_bridge_input<S: 'static>(
             if matches!(ev.key, Key::Command('q' | 'w')) && !surf.frame().header.has_modal() {
                 return false;
             }
-            let _ = surf.handle_key(now_ns, ev, Some(tx));
+            surf.handle_interactive_key(now_ns, ev, tx);
             true
         })
+}
+
+fn collect_draw_bands(frame: &Frame, overlay: bool) -> Vec<u8> {
+    let mut bands = BTreeSet::new();
+    for q in &frame.quads {
+        if q.is_overlay() == overlay {
+            bands.insert(q.draw_band());
+        }
+    }
+    for t in &frame.tris {
+        if t.is_overlay() == overlay {
+            bands.insert(t.draw_band());
+        }
+    }
+    for s in &frame.strokes {
+        if s.is_overlay() == overlay {
+            bands.insert(s.draw_band());
+        }
+    }
+    for r in &frame.runs {
+        if r.is_overlay() == overlay {
+            bands.insert(r.draw_band());
+        }
+    }
+    bands.into_iter().collect()
 }
 
 fn linear_color(rgba: [f32; 4]) -> Color {
@@ -919,13 +1083,18 @@ fn linear_color(rgba: [f32; 4]) -> Color {
     }
 }
 
-fn wrap_clipped(key: String, clip: [f32; 4], child: El) -> El {
-    el().key(key)
-        .size(clip[2].max(0.0), clip[3].max(0.0))
-        .absolute(clip[0], clip[1])
-        .clip_rounded(0.0)
-        .a11y_hidden()
-        .child(child)
+fn wrap_clipped(key: String, clip: ClipRect, child: El) -> El {
+    let mut box_el = el()
+        .key(key)
+        .size(clip.rect[2].max(0.0), clip.rect[3].max(0.0))
+        .absolute(clip.rect[0], clip.rect[1])
+        .a11y_hidden();
+    box_el = if clip.radii.iter().any(|&r| r > 0.0) {
+        box_el.clip_corners(clip.radii)
+    } else {
+        box_el.clip_rounded(0.0)
+    };
+    box_el.child(child)
 }
 
 fn mount_native_slot(key: &str, slot: &NativeSlotRect, child: El) -> Option<El> {
@@ -954,13 +1123,14 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let clip = q.effective_clip(&frame.clips);
+    let dark = frame.header.is_dark();
+    let clip = q.effective_clip_rect(&frame.clips);
     let (local_x, local_y) = if let Some(c) = clip {
-        (x - c[0], y - c[1])
+        (x - c.rect[0], y - c.rect[1])
     } else {
         (x, y)
     };
-    if let Some((start, end, vertical)) = q.gradient_stops_linear() {
+    if let Some((start, end, vertical)) = q.gradient_stops_rune_blended(dark) {
         if start[3] <= 0.001 && end[3] <= 0.001 {
             return None;
         }
@@ -983,11 +1153,13 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
             node
         });
     }
-    let fill = q.fill_linear();
-    let border = q.border_linear();
+    let fill = q.fill_rune_blended(dark);
+    let border = q.border_rune_blended(dark);
     let has_fill = fill[3] > 0.001;
     let has_border = q.border_w > 0.0 && border[3] > 0.001;
-    if !has_fill && !has_border {
+    let sh_alpha = q.shadow_alpha(dark);
+    let has_shadow = sh_alpha > 0.001;
+    if !has_fill && !has_border && !has_shadow {
         return None;
     }
     let mut node = el()
@@ -1001,6 +1173,18 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     if has_border {
         node = node.border(q.border_w, linear_color(border));
     }
+    if has_shadow {
+        node = node.shadow(
+            q.shadow[1],
+            q.shadow[0],
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: sh_alpha,
+            },
+        );
+    }
     if q.radii.iter().any(|&r| r > 0.0) {
         node = node.corners(q.radii);
     }
@@ -1011,30 +1195,35 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     }
 }
 
-/// Group vector tris/strokes by optional `clip_ix` so every clipped group honors `frame.clips`.
-fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
+/// Group vector tris/strokes for a single draw band by optional `clip_ix` so every
+/// clipped group honors `frame.clips` and exact Blood draw-band z-order.
+fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec<El> {
     struct Bucket {
         tri_pts: Vec<[f32; 2]>,
         tri_colors: Vec<Color>,
-        strokes: Vec<(Vec<[f32; 2]>, f32, Color)>,
+        strokes: Vec<(Vec<[f32; 2]>, f32, LineCap, Color)>,
     }
 
+    let dark = frame.header.is_dark();
     let mut buckets: BTreeMap<Option<usize>, Bucket> = BTreeMap::new();
 
     for tri in &frame.tris {
-        if tri.is_overlay() != overlay {
+        if tri.is_overlay() != overlay || tri.draw_band() != band {
             continue;
         }
         let max_alpha = tri.ink_a[3].max(tri.ink_b[3]).max(tri.ink_c[3]);
         if max_alpha <= 0.001 {
             continue;
         }
-        let avg = unpremul_linear([
-            (tri.ink_a[0] + tri.ink_b[0] + tri.ink_c[0]) / 3.0,
-            (tri.ink_a[1] + tri.ink_b[1] + tri.ink_c[1]) / 3.0,
-            (tri.ink_a[2] + tri.ink_b[2] + tri.ink_c[2]) / 3.0,
-            (tri.ink_a[3] + tri.ink_b[3] + tri.ink_c[3]) / 3.0,
-        ]);
+        let avg = linear_premul_to_rune_srgb_blend(
+            [
+                (tri.ink_a[0] + tri.ink_b[0] + tri.ink_c[0]) / 3.0,
+                (tri.ink_a[1] + tri.ink_b[1] + tri.ink_c[1]) / 3.0,
+                (tri.ink_a[2] + tri.ink_b[2] + tri.ink_c[2]) / 3.0,
+                (tri.ink_a[3] + tri.ink_b[3] + tri.ink_c[3]) / 3.0,
+            ],
+            dark,
+        );
         if avg[3] <= 0.001 {
             continue;
         }
@@ -1059,10 +1248,10 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
     }
 
     for st in &frame.strokes {
-        if st.is_overlay() != overlay {
+        if st.is_overlay() != overlay || st.draw_band() != band {
             continue;
         }
-        let col = st.color_linear();
+        let col = st.color_rune_blended(dark);
         if col[3] <= 0.001 || st.end_w[2] <= 0.0 {
             continue;
         }
@@ -1075,6 +1264,57 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
         let (ox, oy) = clip_key
             .and_then(|ix| frame.clips.get(ix))
             .map_or((0.0, 0.0), |c| (c.rect[0], c.rect[1]));
+
+        // Butt-capped circular arcs (PieChart, DonutChart) must render as solid annular
+        // sectors rather than unjoined butt polyline chords that leave radial wedge seams.
+        if st.kind == STROKE_ARC && !st.is_round_cap() {
+            let cx = st.ctrl[0] - ox;
+            let cy = st.ctrl[1] - oy;
+            let a0 = st.ctrl[2];
+            let a1 = st.ctrl[3];
+            let r = st.end_w[0].max(0.0);
+            let half_w = st.width() * 0.5;
+            let r_in = (r - half_w).max(0.0);
+            let r_out = r + half_w;
+            if r_out > 0.0 && (a1 - a0).abs() > 1e-5 {
+                let steps = (((a1 - a0).abs() / (PI / 24.0)).ceil() as usize).clamp(8, 64);
+                let bucket = buckets.entry(clip_key).or_insert_with(|| Bucket {
+                    tri_pts: Vec::new(),
+                    tri_colors: Vec::new(),
+                    strokes: Vec::new(),
+                });
+                let c = linear_color(col);
+                for i in 0..steps {
+                    let t0 = i as f32 / steps as f32;
+                    let t1 = (i + 1) as f32 / steps as f32;
+                    let ang0 = a0 + (a1 - a0) * t0;
+                    let ang1 = a0 + (a1 - a0) * t1;
+                    let (s0, c0) = ang0.sin_cos();
+                    let (s1, c1) = ang1.sin_cos();
+                    let o0 = [cx + r_out * c0, cy + r_out * s0];
+                    let o1 = [cx + r_out * c1, cy + r_out * s1];
+                    if r_in <= 1e-3 {
+                        bucket.tri_pts.push([cx, cy]);
+                        bucket.tri_pts.push(o0);
+                        bucket.tri_pts.push(o1);
+                        bucket.tri_colors.push(c);
+                    } else {
+                        let i0 = [cx + r_in * c0, cy + r_in * s0];
+                        let i1 = [cx + r_in * c1, cy + r_in * s1];
+                        bucket.tri_pts.push(i0);
+                        bucket.tri_pts.push(o0);
+                        bucket.tri_pts.push(o1);
+                        bucket.tri_colors.push(c);
+                        bucket.tri_pts.push(i0);
+                        bucket.tri_pts.push(o1);
+                        bucket.tri_pts.push(i1);
+                        bucket.tri_colors.push(c);
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut pts = match st.kind {
             STROKE_QUAD => {
                 let p0 = [st.ctrl[0], st.ctrl[1]];
@@ -1099,12 +1339,19 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
             pt[1] -= oy;
         }
         if pts.len() >= 2 {
+            let cap = if st.is_round_cap() {
+                LineCap::Round
+            } else {
+                LineCap::Butt
+            };
             let bucket = buckets.entry(clip_key).or_insert_with(|| Bucket {
                 tri_pts: Vec::new(),
                 tri_colors: Vec::new(),
                 strokes: Vec::new(),
             });
-            bucket.strokes.push((pts, st.width(), linear_color(col)));
+            bucket
+                .strokes
+                .push((pts, st.width(), cap, linear_color(col)));
         }
     }
 
@@ -1114,8 +1361,8 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
         if !bucket.tri_colors.is_empty() {
             shape = shape.triangles(bucket.tri_pts, bucket.tri_colors);
         }
-        for (pts, w, col) in bucket.strokes {
-            shape = shape.stroke(pts, w, col);
+        for (pts, w, cap, col) in bucket.strokes {
+            shape = shape.stroke_with(pts, false, w, cap, col);
         }
         if shape.is_empty() {
             continue;
@@ -1128,7 +1375,7 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
                 .size(c.rect[2].max(1.0), c.rect[3].max(1.0))
                 .absolute(0.0, 0.0)
                 .a11y_hidden();
-            out.push(wrap_clipped(format!("{key}-clip-box-{ix}"), c.rect, node));
+            out.push(wrap_clipped(format!("{key}-clip-box-{ix}"), *c, node));
         } else {
             out.push(
                 canvas(shape)
@@ -1142,45 +1389,142 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool) -> Vec<El> {
     out
 }
 
-fn paint_text_run(prefix: &str, index: usize, r: &TextRun, text_buf: &str) -> Option<El> {
-    let content = r.text(text_buf);
-    if content.is_empty() || r.rgba[3] == 0 || r.rect[2] <= 0.0 || r.rect[3] <= 0.0 {
-        return None;
+/// `TextRun.align` bit 2 (`UI_RUN_TRIM_CAP` in Blood `ui`): vertically center on cap height.
+const RUN_TRIM_CAP: u8 = 0x04;
+/// Blood's Windows DirectWrite default sans (`Segoe UI Variable Text`) natural line ratio:
+/// `(ascent 2210 + descent 514) / upm 2048`.
+const BLOOD_SANS_LINE_RATIO: f32 = 2724.0 / 2048.0;
+/// Blood's Windows DirectWrite default mono (`Cascadia Mono`) natural line ratio:
+/// `(ascent 1900 + descent 480) / upm 2048`.
+const BLOOD_MONO_LINE_RATIO: f32 = 2380.0 / 2048.0;
+/// Difference between Blood's `RUN_TRIM_CAP` baseline `(h + cap)/2` and normal `(h + asc - desc)/2`
+/// for `Segoe UI Variable Text`: `(1434 - (2210 - 514)) / (2 * 2048)`.
+const BLOOD_SANS_CAP_TRIM_OFFSET: f32 = -262.0 / 4096.0;
+
+#[must_use]
+const fn blood_face_is_mono(face: u8) -> bool {
+    face == 4 || face == 6
+}
+
+/// Match Blood's `slot_opsz_bucket` (`win/text_win.c:570-584`) for `Segoe UI Variable`:
+/// `< 12 pt` -> `8.0` (Small), `12 ..< 20 pt` -> `10.5` (Text), `>= 20 pt` -> `36.0` (Display).
+#[must_use]
+pub const fn blood_optical_size_pt(size_pt: f32) -> f32 {
+    if size_pt < 12.0 {
+        8.0
+    } else if size_pt < 20.0 {
+        10.5
+    } else {
+        36.0
     }
-    let col = Color::srgba(u32::from_be_bytes(r.rgba));
-    let align = match r.align_kind() {
-        1 => Align::Center,
-        2 => Align::End,
-        _ => Align::Start,
-    };
-    let weight = match r.face {
+}
+
+#[must_use]
+const fn blood_natural_line_height(face: u8, size_pt: f32) -> f32 {
+    if blood_face_is_mono(face) {
+        size_pt * BLOOD_MONO_LINE_RATIO
+    } else {
+        size_pt * BLOOD_SANS_LINE_RATIO
+    }
+}
+
+#[must_use]
+const fn blood_cap_trim_offset_y(face: u8, size_pt: f32) -> f32 {
+    if blood_face_is_mono(face) {
+        0.0
+    } else {
+        size_pt * BLOOD_SANS_CAP_TRIM_OFFSET
+    }
+}
+
+/// Map a Blood `ui.FACE_*` slot and point size into a Rune [`TextStyle`] matching Blood's native
+/// host typography (system UI sans + optical size on Windows/macOS/Linux, system mono for
+/// `FACE_MONO`/`FACE_TABULAR_MONO`, and `tnum` for `FACE_TABULAR_MONO`).
+#[must_use]
+pub const fn blood_text_style_for_rune(face: u8, font_size: f32) -> TextStyle {
+    let size = if font_size < 6.0 { 6.0 } else { font_size };
+    let weight = match face {
         1 => 500.0,
         2 => 600.0,
         3 => 700.0,
         5 => 300.0,
         _ => 400.0,
     };
-    let mut style = TextStyle::new(r.font_size.max(8.0), weight);
-    if r.face == 4 {
-        style = style.mono();
+    let mut style = TextStyle::new(size, weight).lh(blood_natural_line_height(face, size));
+    if blood_face_is_mono(face) {
+        style = style.family(Family::SystemMono);
+        if face == 6 {
+            style = style.features("'tnum' 1");
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            style = style
+                .family(Family::Named("Segoe UI Variable, Segoe UI, Arial"))
+                .optical_size(blood_optical_size_pt(size));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            style = style.family(Family::Named("System Font"));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            style = style.family(Family::Named("DejaVu Sans, Noto Sans, Inter"));
+        }
     }
+    style
+}
+
+fn paint_text_run(prefix: &str, index: usize, r: &TextRun, text_buf: &str) -> Option<El> {
+    let content = r.text(text_buf);
+    if content.is_empty()
+        || r.rgba[3] == 0
+        || !r.font_size.is_finite()
+        || r.font_size <= 0.0
+        || r.rect[2] <= 0.0
+        || r.rect[3] <= 0.0
+    {
+        return None;
+    }
+    let size = r.font_size.max(6.0);
+    let col = Color::srgba(u32::from_be_bytes(r.rgba));
+    let align = match r.align_kind() {
+        1 => Align::Center,
+        2 => Align::End,
+        _ => Align::Start,
+    };
+    let style = blood_text_style_for_rune(r.face, size);
+    let is_trim_cap = (r.align & RUN_TRIM_CAP) != 0;
+    let is_multiline = (!is_trim_cap && r.rect[3] > size * 2.2) || content.contains('\n');
     let x = r.rect[0] + r.shift[0];
-    let y = r.rect[1] + r.shift[1];
+    let mut y = r.rect[1] + r.shift[1];
+    if !is_multiline && is_trim_cap {
+        y += blood_cap_trim_offset_y(r.face, size);
+    }
     let (local_x, local_y) = if r.has_clip() {
         (x - r.clip[0], y - r.clip[1])
     } else {
         (x, y)
     };
-    let node = el()
+    let mut label = text(content).w_full().font(style).color(col).align(align);
+    let mut container = el()
         .key(format!("{prefix}-run-{index}"))
         .size(r.rect[2], r.rect[3])
         .absolute(local_x, local_y)
-        .a11y_hidden()
-        .child(text(content).w_full().font(style).color(col).align(align));
+        .a11y_hidden();
+    if is_multiline {
+        label = label.wrap();
+    } else {
+        container = container.center_y();
+    }
+    let node = container.child(label);
     if r.has_clip() {
         Some(wrap_clipped(
             format!("{prefix}-run-clip-{index}"),
-            r.clip,
+            ClipRect {
+                rect: r.clip,
+                radii: [0.0; 4],
+            },
             node,
         ))
     } else {
@@ -1260,5 +1604,280 @@ mod tests {
         let rgba = surf_gpu.pixels_handle().rgba();
         assert_eq!(&rgba[..4], &[120, 80, 40, 255]);
         let _gpu_el = surf_gpu.view("gpu", |_| None);
+    }
+
+    #[test]
+    fn rune_ctrl_maps_to_blood_super_on_non_macos_and_draw_bands_sort() {
+        let mods = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let mapped = rune_mods_to_blood(mods);
+        #[cfg(target_os = "macos")]
+        assert_eq!(mapped, keys::MOD_CTRL);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(mapped, keys::MOD_SUPER);
+
+        let mut frame = Frame::default();
+        frame.quads.push(Quad {
+            rect: [0.0, 0.0, 20.0, 20.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            border_w: 0.0,
+            fill_premul: [1.0; 4],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            flags: 2 << blood_bridge::abi::QUAD_DRAW_BAND_SHIFT,
+            kind: 0,
+        });
+        frame.strokes.push(blood_bridge::Stroke {
+            ctrl: [0.0, 0.0, 0.0, 0.0],
+            end_w: [10.0, 0.0, 2.0],
+            ink_premul: [0.5, 0.5, 0.5, 1.0],
+            kind: 0,
+            clip_ix: u32::MAX,
+            flags: 0,
+        });
+        frame.runs.push(TextRun {
+            rect: [0.0, 0.0, 40.0, 16.0],
+            clip: [0.0; 4],
+            shift: [0.0; 2],
+            font_size: 13.0,
+            byte_off: 0,
+            byte_len: 0,
+            rgba: [0, 0, 0, 255],
+            face: 0,
+            align: 0,
+            draw_band: 1,
+        });
+        assert_eq!(collect_draw_bands(&frame, false), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn rune_runtime_click_focuses_surface_and_delivers_keys() {
+        struct AppState {
+            surf: RuneBridgeSurface,
+        }
+        let mock = MockTransport::new();
+        // Include a textbox A11yNode directly under the click point to verify delegated
+        // a11y textboxes never steal pointer clicks from the Blood surface!
+        mock.set_a11y(
+            "Filter",
+            vec![blood_bridge::A11yNode {
+                rect: [16.0, 62.0, 200.0, 36.0],
+                label_at: 0,
+                label_len: 6,
+                value_at: 0,
+                value_len: 0,
+                role: 8,
+                flags: 0,
+            }],
+        );
+        let session = BridgeSession::open(
+            Arc::clone(&mock) as Arc<dyn BridgeTransport>,
+            400.0,
+            240.0,
+            1.0,
+            RenderTier::VectorPod,
+            &[],
+        )
+        .unwrap();
+        let state = AppState {
+            surf: RuneBridgeSurface::new(session, 1),
+        };
+        fn view(s: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
+            el().key("root")
+                .w_full()
+                .h_full()
+                .child(s.surf.view_interactive(
+                    "blood-surf",
+                    |st: &mut AppState| &mut st.surf,
+                    |_| None,
+                ))
+        }
+        let mut rt = rune::Runtime::new(state, view, (400.0, 240.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_down(115.0, 82.0);
+        rt.pointer_up(115.0, 82.0);
+        rt.frame(0.05);
+        rt.key(KeyEvent {
+            key: Key::Text("a".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.10);
+        let steps = mock.recorded_steps();
+        assert!(
+            steps
+                .iter()
+                .any(|&(k, _, _, _)| k == blood_bridge::HostEventKind::Text as u32),
+            "expected Blood Text event after click + Key::Text, steps={steps:?}"
+        );
+    }
+
+    #[test]
+    fn blood_text_style_maps_faces_sizes_optical_buckets_and_tabular_mono() {
+        let regular = blood_text_style_for_rune(0, 14.0);
+        assert_eq!(regular.size, 14.0);
+        assert_eq!(regular.weight, 400.0);
+        assert!((regular.line_height - 14.0 * BLOOD_SANS_LINE_RATIO).abs() < 1e-4);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                regular.family,
+                Family::Named("Segoe UI Variable, Segoe UI, Arial")
+            );
+            assert_eq!(regular.optical_size, rune::OpticalSize::Fixed(10.5));
+        }
+
+        let small = blood_text_style_for_rune(5, 4.0);
+        assert_eq!(small.size, 6.0);
+        assert_eq!(small.weight, 300.0);
+        #[cfg(target_os = "windows")]
+        assert_eq!(small.optical_size, rune::OpticalSize::Fixed(8.0));
+
+        let display = blood_text_style_for_rune(3, 24.0);
+        assert_eq!(display.weight, 700.0);
+        #[cfg(target_os = "windows")]
+        assert_eq!(display.optical_size, rune::OpticalSize::Fixed(36.0));
+
+        assert_eq!(blood_text_style_for_rune(1, 14.0).weight, 500.0);
+        assert_eq!(blood_text_style_for_rune(2, 14.0).weight, 600.0);
+
+        let mono = blood_text_style_for_rune(4, 13.0);
+        assert_eq!(mono.family, Family::SystemMono);
+        assert_eq!(mono.features, "");
+        assert!((mono.line_height - 13.0 * BLOOD_MONO_LINE_RATIO).abs() < 1e-4);
+
+        let tmono = blood_text_style_for_rune(6, 13.0);
+        assert_eq!(tmono.family, Family::SystemMono);
+        assert_eq!(tmono.features, "'tnum' 1");
+    }
+
+    #[test]
+    fn paint_text_run_handles_single_line_trim_cap_wrapped_and_zero_size() {
+        let buf = "Workspace\nAll clusters healthy and wrapped";
+        let zero = TextRun {
+            rect: [0.0, 0.0, 100.0, 20.0],
+            clip: [0.0; 4],
+            shift: [0.0; 2],
+            font_size: 0.0,
+            byte_off: 0,
+            byte_len: 9,
+            rgba: [20, 20, 20, 255],
+            face: 1,
+            align: 0,
+            draw_band: 0,
+        };
+        assert!(paint_text_run("t", 0, &zero, buf).is_none());
+
+        let trim_cap = TextRun {
+            rect: [8.0, 10.0, 90.0, 28.0],
+            clip: [0.0; 4],
+            shift: [0.0; 2],
+            font_size: 14.0,
+            byte_off: 0,
+            byte_len: 9,
+            rgba: [20, 20, 20, 255],
+            face: 1,
+            align: RUN_TRIM_CAP,
+            draw_band: 0,
+        };
+        assert!(paint_text_run("t", 1, &trim_cap, buf).is_some());
+
+        let wrapped = TextRun {
+            rect: [8.0, 44.0, 120.0, 60.0],
+            clip: [0.0; 4],
+            shift: [0.0; 2],
+            font_size: 14.0,
+            byte_off: 10,
+            byte_len: 32,
+            rgba: [80, 80, 80, 255],
+            face: 0,
+            align: 0,
+            draw_band: 0,
+        };
+        assert!(paint_text_run("t", 2, &wrapped, buf).is_some());
+    }
+
+    #[test]
+    fn rune_interactive_view_queues_events_and_wheel_preserves_sign() {
+        struct AppState {
+            surf: RuneBridgeSurface,
+        }
+        let mock = MockTransport::new();
+        let session = BridgeSession::open(
+            Arc::clone(&mock) as Arc<dyn BridgeTransport>,
+            400.0,
+            240.0,
+            1.0,
+            RenderTier::VectorPod,
+            &[],
+        )
+        .unwrap();
+        let mut state = AppState {
+            surf: RuneBridgeSurface::new(session, 1),
+        };
+        // Direct dispatch_input returns events without double-queuing into pending_events.
+        mock.push_event(BridgeEvent {
+            tag: 1,
+            action_id: 42,
+            payload: b"direct".to_vec(),
+        });
+        let direct = state
+            .surf
+            .dispatch_input(2_000_000, &BloodInput::Tick, None)
+            .unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].action_id, 42);
+        assert!(state.surf.drain_events().is_empty());
+
+        // Wheel-down (`dy < 0` matching Windows/macOS native scroll delta) forwards negative `dy`
+        // into `BloodInput::Scroll` without double-negating.
+        let _ = state
+            .surf
+            .handle_wheel(
+                3_000_000,
+                &WheelEvent::new(0.0, -36.0).at(100.0, 100.0),
+                None,
+            )
+            .unwrap();
+        let steps = mock.recorded_steps();
+        let scroll = steps
+            .iter()
+            .rev()
+            .find(|&&(k, _, _, _)| k == blood_bridge::HostEventKind::Scroll as u32)
+            .expect("expected recorded Scroll event");
+        assert!(
+            scroll.3 < 0,
+            "expected negative scroll dy for wheel-down, got {scroll:?}"
+        );
+
+        fn view(s: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
+            el().key("root")
+                .w_full()
+                .h_full()
+                .child(s.surf.view_interactive(
+                    "blood-surf",
+                    |st: &mut AppState| &mut st.surf,
+                    |_| None,
+                ))
+        }
+        let mut rt = rune::Runtime::new(state, view, (400.0, 240.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Events emitted inside `view_interactive` handlers are queued and returned by `drain_events`.
+        mock.push_event(BridgeEvent {
+            tag: 2,
+            action_id: 1001,
+            payload: b"increment".to_vec(),
+        });
+        rt.pointer_down(120.0, 60.0);
+        rt.pointer_up(120.0, 60.0);
+        rt.frame(0.05);
+        let drained = rt.state.surf.drain_events();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].action_id, 1001);
+        assert_eq!(drained[0].payload_str(), Some("increment"));
+        assert!(rt.state.surf.drain_events().is_empty());
     }
 }

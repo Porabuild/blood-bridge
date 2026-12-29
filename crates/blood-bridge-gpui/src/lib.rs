@@ -21,22 +21,23 @@ pub use blood_bridge::{
     PixelFrame, RenderTier, Wakeup,
 };
 
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
-use blood_bridge::{Quad, Stroke, TextRun, Tri, keys, unpremul_srgb};
+use blood_bridge::abi::{STROKE_ARC, STROKE_LINE, STROKE_QUAD};
+use blood_bridge::{ClipRect, Quad, Stroke, TextRun, Tri, keys, linear_premul_to_srgb_blend};
 use gpui::{
-    AnyElement, App, AvailableSpace, Background, BorderStyle, Bounds, ClipboardItem, ContentMask,
-    Context, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
-    RenderImage, Rgba, ScrollDelta, ScrollEvent, Size, Style, TextAlign, TextRun as GpuiRun,
-    UTF16Selection, Window, bounds, canvas, deferred, div, linear_color_stop, linear_gradient,
-    point, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, ClipboardItem,
+    ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
+    ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Font, FontFeatures,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
+    KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta, ScrollEvent, Size, Style,
+    TextAlign, TextRun as GpuiRun, UTF16Selection, Window, bounds, canvas, deferred, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
@@ -57,6 +58,10 @@ pub const fn blood_cursor_to_gpui(cursor: CursorKind) -> CursorStyle {
 }
 
 /// Convert GPUI [`Modifiers`] into Blood's `keys::MOD_*` bitmask (`ui.engine.mac_mods`).
+///
+/// On non-macOS platforms Blood's native hosts map physical `Ctrl` exclusively to
+/// `MOD_SUPER` (`ui.Mods.cmd = true, ctrl = false`) and `Win`/`Super` to `MOD_CTRL`,
+/// because Blood's `ui.edit_key` requires `mods.cmd && !mods.ctrl`.
 #[must_use]
 pub const fn gpui_mods_to_blood(mods: Modifiers) -> u32 {
     let mut out = 0u32;
@@ -66,13 +71,71 @@ pub const fn gpui_mods_to_blood(mods: Modifiers) -> u32 {
     if mods.alt {
         out |= keys::MOD_ALT;
     }
-    if mods.control {
-        out |= keys::MOD_CTRL;
+    #[cfg(target_os = "macos")]
+    {
+        if mods.control {
+            out |= keys::MOD_CTRL;
+        }
+        if mods.platform {
+            out |= keys::MOD_SUPER;
+        }
     }
-    if mods.platform {
-        out |= keys::MOD_SUPER;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if mods.control {
+            out |= keys::MOD_SUPER;
+        }
+        if mods.platform {
+            out |= keys::MOD_CTRL;
+        }
     }
     out
+}
+
+/// Whether a GPUI [`KeyDownEvent`] represents printable text input (no shortcut
+/// modifiers, not a navigation/editing control key) that GPUI will also deliver
+/// via [`EntityInputHandler::replace_text_in_range`].
+#[must_use]
+pub fn is_gpui_printable_key(ev: &KeyDownEvent) -> bool {
+    let mods = ev.keystroke.modifiers;
+    if mods.control || mods.platform || mods.alt {
+        return false;
+    }
+    let key = ev.keystroke.key.as_str();
+    if matches!(
+        key,
+        "tab"
+            | "enter"
+            | "return"
+            | "escape"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "menu"
+            | "contextmenu"
+    ) {
+        return false;
+    }
+    if let Some(rest) = key.strip_prefix('f')
+        && rest.parse::<u32>().is_ok_and(|n| (1..=12).contains(&n))
+    {
+        return false;
+    }
+    key == "space"
+        || ev
+            .keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+        || key.chars().count() == 1
 }
 
 /// Translate a GPUI [`KeyDownEvent`] into a Blood `(key_code, mods)` pair.
@@ -189,6 +252,7 @@ pub struct BloodBridgeView {
     slot_builder: Option<SlotBuilder>,
     on_events: Option<EventHandler>,
     use_intrinsic_measure: bool,
+    fit_viewport: bool,
     wake_generation: u64,
     next_frame_scheduled: bool,
     _release_sub: gpui::Subscription,
@@ -222,6 +286,7 @@ impl BloodBridgeView {
             slot_builder: None,
             on_events: None,
             use_intrinsic_measure: false,
+            fit_viewport: false,
             wake_generation: 0,
             next_frame_scheduled: false,
             _release_sub: release_sub,
@@ -243,6 +308,12 @@ impl BloodBridgeView {
     /// Enable intrinsic sizing (`Window::request_keyed_measured_layout`) from Blood's measured bounds.
     pub fn set_intrinsic_measure(&mut self, enabled: bool) {
         self.use_intrinsic_measure = enabled;
+    }
+
+    /// Synchronize Blood's logical viewport to `window.viewport_size()` automatically on
+    /// render (recommended for full-window Mode A / Mode B surfaces).
+    pub fn set_fit_viewport(&mut self, enabled: bool) {
+        self.fit_viewport = enabled;
     }
 
     #[must_use]
@@ -406,7 +477,11 @@ impl BloodBridgeView {
         if !events.is_empty()
             && let Some(cb) = self.on_events.clone()
         {
-            cb(&events, window, cx);
+            // Defer callback delivery until after `BloodBridgeView`'s exclusive entity lease
+            // is released so host event handlers may safely call `commit()` / `rpc()` on this view.
+            window.defer(cx, move |window, cx| {
+                cb(&events, window, cx);
+            });
         }
         cx.notify();
     }
@@ -495,6 +570,12 @@ impl BloodBridgeView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // When a Blood text field is focused, GPUI delivers printable non-shortcut text
+        // via `EntityInputHandler::replace_text_in_range` (WM_CHAR / IME); skip it here so
+        // typed characters are never inserted twice.
+        if self.session.ime_state().active && is_gpui_printable_key(ev) {
+            return;
+        }
         let is_paste = (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
             && ev.keystroke.key.eq_ignore_ascii_case("v");
         if is_paste
@@ -571,11 +652,14 @@ impl EntityInputHandler for BloodBridgeView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let ime = self.session.ime_state();
+        if !ime.active && self.marked_text.is_empty() {
+            return;
+        }
         self.marked_text.clear();
         self.marked_range_utf16 = None;
         let _ = self.session.clear_preedit();
         let now_ns = self.monotonic_now_ns();
-        let ime = self.session.ime_state();
         let (anchor, caret) = match range_utf16 {
             Some(r) => (r.start as u32, r.end as u32),
             None => (ime.selection_anchor, ime.selection_caret),
@@ -656,6 +740,15 @@ impl EntityInputHandler for BloodBridgeView {
 
 impl Render for BloodBridgeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.fit_viewport && !self.use_intrinsic_measure {
+            let vp = window.viewport_size();
+            let vp_w = f32::from(vp.width).floor().max(1.0);
+            let vp_h = f32::from(vp.height).floor().max(1.0);
+            let cur = self.session.frame();
+            if (cur.width - vp_w).abs() >= 1.0 || (cur.height - vp_h).abs() >= 1.0 {
+                let _ = self.session.resize(vp_w, vp_h);
+            }
+        }
         self.refresh_gpu_image_cache();
         self.flush_retired_images(window);
         let frame = self.session.frame();
@@ -895,7 +988,7 @@ impl Element for BloodBridgePaintElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         if !self.overlay_only {
-            let _ = self.entity.update(cx, |view, _| {
+            self.entity.update(cx, |view, _| {
                 view.last_origin = bounds.origin;
             });
             Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
@@ -1051,24 +1144,47 @@ pub fn paint_frame_layer(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let mut bands = BTreeSet::new();
     for q in &frame.quads {
         if q.is_overlay() == overlay {
-            paint_quad(origin, frame, q, window);
+            bands.insert(q.draw_band());
         }
     }
     for tri in &frame.tris {
         if tri.is_overlay() == overlay {
-            paint_tri(origin, frame, tri, window);
+            bands.insert(tri.draw_band());
         }
     }
     for st in &frame.strokes {
         if st.is_overlay() == overlay {
-            paint_stroke(origin, frame, st, window);
+            bands.insert(st.draw_band());
         }
     }
     for run in &frame.runs {
         if run.is_overlay() == overlay {
-            paint_text_run(origin, frame, run, window, cx);
+            bands.insert(run.draw_band());
+        }
+    }
+    for band in bands {
+        for q in &frame.quads {
+            if q.is_overlay() == overlay && q.draw_band() == band {
+                paint_quad(origin, frame, q, window);
+            }
+        }
+        for tri in &frame.tris {
+            if tri.is_overlay() == overlay && tri.draw_band() == band {
+                paint_tri(origin, frame, tri, window);
+            }
+        }
+        for st in &frame.strokes {
+            if st.is_overlay() == overlay && st.draw_band() == band {
+                paint_stroke(origin, frame, st, window);
+            }
+        }
+        for run in &frame.runs {
+            if run.is_overlay() == overlay && run.draw_band() == band {
+                paint_text_run(origin, frame, run, window, cx);
+            }
         }
     }
 }
@@ -1090,20 +1206,120 @@ fn rect_to_bounds(origin: Point<Pixels>, r: [f32; 4]) -> Bounds<Pixels> {
     )
 }
 
+/// GPUI's `ContentMask` only clips to axis-aligned rectangles, so when a quad is clipped by a
+/// rounded `ClipRect` (e.g. `ColorArea` or `ColorSlider` capsule bands), inherit each matching
+/// outer corner radius onto the quad's SDF corners.
+fn inherit_rounded_clip_corners(
+    q_rect: [f32; 4],
+    mut radii: [f32; 4],
+    clip: Option<ClipRect>,
+) -> [f32; 4] {
+    let Some(c) = clip else {
+        return radii;
+    };
+    if !c.radii.iter().any(|&r| r > 0.0) {
+        return radii;
+    }
+    const EPS: f32 = 1.5;
+    let q_left = q_rect[0];
+    let q_top = q_rect[1];
+    let q_right = q_rect[0] + q_rect[2];
+    let q_bottom = q_rect[1] + q_rect[3];
+    let c_left = c.rect[0];
+    let c_top = c.rect[1];
+    let c_right = c.rect[0] + c.rect[2];
+    let c_bottom = c.rect[1] + c.rect[3];
+    let touches_left = q_left <= c_left + EPS;
+    let touches_top = q_top <= c_top + EPS;
+    let touches_right = q_right >= c_right - EPS;
+    let touches_bottom = q_bottom >= c_bottom - EPS;
+    if touches_left && touches_top {
+        radii[0] = radii[0].max(c.radii[0]);
+    }
+    if touches_right && touches_top {
+        radii[1] = radii[1].max(c.radii[1]);
+    }
+    if touches_right && touches_bottom {
+        radii[2] = radii[2].max(c.radii[2]);
+    }
+    if touches_left && touches_bottom {
+        radii[3] = radii[3].max(c.radii[3]);
+    }
+    radii
+}
+
+/// Clamp a horizontal `STROKE_LINE` (such as `ColorSlider` alpha checkerboard rows) inside the
+/// horizontal chord of a rounded `ClipRect` so rectangular stroke caps never poke past pill ends.
+fn clamp_horizontal_stroke_to_rounded_clip(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    half_w: f32,
+    clip: &ClipRect,
+) -> Option<([f32; 2], [f32; 2])> {
+    if !clip.radii.iter().any(|&r| r > 0.0) || (p0[1] - p1[1]).abs() > 0.5 {
+        return Some((p0, p1));
+    }
+    let y = 0.5 * (p0[1] + p1[1]);
+    let c_left = clip.rect[0];
+    let c_top = clip.rect[1];
+    let c_right = clip.rect[0] + clip.rect[2];
+    let c_bottom = clip.rect[1] + clip.rect[3];
+    let y_hi = (y - half_w).max(c_top);
+    let y_lo = (y + half_w).min(c_bottom);
+    let corner_inset = |r: f32, edge_y: f32, is_top: bool| -> f32 {
+        if r <= 0.0 {
+            return 0.0;
+        }
+        let dy = if is_top {
+            (c_top + r - edge_y).max(0.0)
+        } else {
+            (edge_y - (c_bottom - r)).max(0.0)
+        };
+        if dy <= 0.0 {
+            0.0
+        } else if dy >= r {
+            r
+        } else {
+            r - (r * r - dy * dy).sqrt()
+        }
+    };
+    let left_inset =
+        corner_inset(clip.radii[0], y_hi, true).max(corner_inset(clip.radii[3], y_lo, false));
+    let right_inset =
+        corner_inset(clip.radii[1], y_hi, true).max(corner_inset(clip.radii[2], y_lo, false));
+    let min_x = c_left + left_inset;
+    let max_x = c_right - right_inset;
+    if max_x <= min_x {
+        return None;
+    }
+    let lo_x = p0[0].min(p1[0]).max(min_x);
+    let hi_x = p0[0].max(p1[0]).min(max_x);
+    if hi_x <= lo_x {
+        return None;
+    }
+    if p0[0] <= p1[0] {
+        Some(([lo_x, p0[1]], [hi_x, p1[1]]))
+    } else {
+        Some(([hi_x, p0[1]], [lo_x, p1[1]]))
+    }
+}
+
 fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Window) {
     if q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
         return;
     }
+    let dark = frame.header.is_dark();
+    let clip = q.effective_clip_rect(&frame.clips);
+    let eff_radii = inherit_rounded_clip_corners(q.rect, q.radii, clip);
     let b = rect_to_bounds(origin, q.rect);
     let corners = Corners {
-        top_left: px(q.radii[0]),
-        top_right: px(q.radii[1]),
-        bottom_right: px(q.radii[2]),
-        bottom_left: px(q.radii[3]),
+        top_left: px(eff_radii[0]),
+        top_right: px(eff_radii[1]),
+        bottom_right: px(eff_radii[2]),
+        bottom_left: px(eff_radii[3]),
     };
-    let clip = q.effective_clip(&frame.clips);
 
-    if let Some((start_srgb, end_srgb, vertical)) = q.gradient_stops_srgb() {
+    if let Some((start_srgb, end_srgb, vertical)) = q.gradient_stops_srgb_blended(dark) {
         if start_srgb[3] <= 0.001 && end_srgb[3] <= 0.001 {
             return;
         }
@@ -1125,7 +1341,7 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
         };
         if let Some(c) = clip {
             let mask = ContentMask {
-                bounds: rect_to_bounds(origin, c),
+                bounds: rect_to_bounds(origin, c.rect),
             };
             window.with_content_mask(Some(mask), draw);
         } else {
@@ -1134,11 +1350,13 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
         return;
     }
 
-    let fill_rgba = q.fill_srgb();
-    let border_rgba = q.border_srgb();
+    let fill_rgba = q.fill_srgb_blended(dark);
+    let border_rgba = q.border_srgb_blended(dark);
     let has_fill = fill_rgba[3] > 0.001;
     let has_border = q.border_w > 0.0 && border_rgba[3] > 0.001;
-    if !has_fill && !has_border {
+    let sh_alpha = q.shadow_alpha(dark);
+    let has_shadow = sh_alpha > 0.001;
+    if !has_fill && !has_border && !has_shadow {
         return;
     }
     let border_widths = if has_border {
@@ -1147,18 +1365,33 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
         Edges::default()
     };
     let draw = |window: &mut Window| {
-        window.paint_quad(gpui::quad(
-            b,
-            corners,
-            srgb_to_hsla(fill_rgba),
-            border_widths,
-            srgb_to_hsla(border_rgba),
-            BorderStyle::Solid,
-        ));
+        if has_shadow {
+            window.paint_drop_shadows(
+                b,
+                corners,
+                &[BoxShadow {
+                    color: srgb_to_hsla([0.0, 0.0, 0.0, sh_alpha]),
+                    offset: point(px(0.0), px(q.shadow[1])),
+                    blur_radius: px(q.shadow[0]),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }],
+            );
+        }
+        if has_fill || has_border {
+            window.paint_quad(gpui::quad(
+                b,
+                corners,
+                srgb_to_hsla(fill_rgba),
+                border_widths,
+                srgb_to_hsla(border_rgba),
+                BorderStyle::Solid,
+            ));
+        }
     };
     if let Some(c) = clip {
         let mask = ContentMask {
-            bounds: rect_to_bounds(origin, c),
+            bounds: rect_to_bounds(origin, c.rect),
         };
         window.with_content_mask(Some(mask), draw);
     } else {
@@ -1177,7 +1410,7 @@ fn paint_tri(origin: Point<Pixels>, frame: &Frame, tri: &Tri, window: &mut Windo
         (tri.ink_a[2] + tri.ink_b[2] + tri.ink_c[2]) / 3.0,
         (tri.ink_a[3] + tri.ink_b[3] + tri.ink_c[3]) / 3.0,
     ];
-    let color = srgb_to_hsla(unpremul_srgb(avg));
+    let color = srgb_to_hsla(linear_premul_to_srgb_blend(avg, frame.header.is_dark()));
     if color.a <= 0.001 {
         return;
     }
@@ -1206,10 +1439,14 @@ fn paint_tri(origin: Point<Pixels>, frame: &Frame, tri: &Tri, window: &mut Windo
 }
 
 fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut Window) {
-    let color = srgb_to_hsla(st.color_srgb());
+    let color = srgb_to_hsla(st.color_srgb_blended(frame.header.is_dark()));
     if color.a <= 0.001 || st.end_w[2] <= 0.0 {
         return;
     }
+    let resolved_clip = st
+        .clip_index()
+        .and_then(|ix| frame.clips.get(ix))
+        .filter(|clip| clip.rect[2] > 0.0 && clip.rect[3] > 0.0);
     let mut builder = PathBuilder::stroke(px(st.width()));
     match st.kind {
         STROKE_ARC => {
@@ -1229,6 +1466,21 @@ fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut 
             builder.move_to(p0);
             builder.curve_to(p1, c);
         }
+        STROKE_LINE => {
+            let mut a = [st.ctrl[0], st.ctrl[1]];
+            let mut b = [st.end_w[0], st.end_w[1]];
+            if let Some(clip) = resolved_clip {
+                let Some((ca, cb)) =
+                    clamp_horizontal_stroke_to_rounded_clip(a, b, st.end_w[2], clip)
+                else {
+                    return;
+                };
+                a = ca;
+                b = cb;
+            }
+            builder.move_to(point(origin.x + px(a[0]), origin.y + px(a[1])));
+            builder.line_to(point(origin.x + px(b[0]), origin.y + px(b[1])));
+        }
         _ => {
             let p0 = point(origin.x + px(st.ctrl[0]), origin.y + px(st.ctrl[1]));
             let p1 = point(origin.x + px(st.end_w[0]), origin.y + px(st.end_w[1]));
@@ -1239,11 +1491,7 @@ fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut 
     let Ok(path) = builder.build() else {
         return;
     };
-    if let Some(ix) = st.clip_index()
-        && let Some(clip) = frame.clips.get(ix)
-        && clip.rect[2] > 0.0
-        && clip.rect[3] > 0.0
-    {
+    if let Some(clip) = resolved_clip {
         let mask = ContentMask {
             bounds: rect_to_bounds(origin, clip.rect),
         };
@@ -1255,6 +1503,117 @@ fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut 
     window.paint_path(path, color);
 }
 
+/// `TextRun.align` bit 2 (`UI_RUN_TRIM_CAP` in Blood `ui`): vertically center on cap height.
+const RUN_TRIM_CAP: u8 = 0x04;
+
+static GPUI_MONO_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+#[must_use]
+const fn blood_face_is_mono(face: u8) -> bool {
+    face == 4 || face == 6
+}
+
+/// Match Blood's Windows DirectWrite optical-size buckets (`win/text_win.c:570-584`) using the
+/// DirectWrite WSS sub-family names exposed by `GetSystemFontCollection` on Windows 11.
+/// On Windows 10 where `Segoe UI Variable *` is absent, GPUI's fallback stack falls back to
+/// `"Segoe UI"` and `"Arial"`.
+#[must_use]
+pub const fn blood_windows_sans_family(size_pt: f32) -> &'static str {
+    if size_pt < 12.0 {
+        "Segoe UI Variable Small"
+    } else if size_pt < 20.0 {
+        "Segoe UI Variable Text"
+    } else {
+        "Segoe UI Variable Display"
+    }
+}
+
+fn select_mono_family_from_installed(installed: &[String]) -> &'static str {
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &["SF Mono", "Menlo", "Monaco"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const CANDIDATES: &[&str] = &[
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Noto Sans Mono",
+        "monospace",
+    ];
+
+    for &candidate in CANDIDATES {
+        if installed
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return candidate;
+        }
+    }
+    CANDIDATES[0]
+}
+
+fn resolve_gpui_mono_family(window: &Window) -> &'static str {
+    GPUI_MONO_FAMILY.get_or_init(|| {
+        let installed = window.text_system().all_font_names();
+        select_mono_family_from_installed(&installed)
+    })
+}
+
+/// Map a Blood `ui.FACE_*` slot and point size onto a GPUI [`Font`] matching Blood's native
+/// DirectWrite / CoreText / FreeType system typography.
+#[must_use]
+pub fn blood_font_for_gpui(
+    mut font: Font,
+    face: u8,
+    font_size: f32,
+    mono_family: Option<&'static str>,
+) -> Font {
+    let size_pt = font_size.max(6.0);
+    font.weight = match face {
+        1 => FontWeight::MEDIUM,
+        2 => FontWeight::SEMIBOLD,
+        3 => FontWeight::BOLD,
+        5 => FontWeight::LIGHT,
+        _ => FontWeight::NORMAL,
+    };
+    if blood_face_is_mono(face) {
+        let family = mono_family.unwrap_or({
+            #[cfg(target_os = "windows")]
+            {
+                "Cascadia Mono"
+            }
+            #[cfg(target_os = "macos")]
+            {
+                "SF Mono"
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                "DejaVu Sans Mono"
+            }
+        });
+        font.family = family.into();
+        if face == 6 {
+            font.features = FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            font.family = blood_windows_sans_family(size_pt).into();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = size_pt;
+        }
+    }
+    font
+}
+
+fn split_text_run_lines(text: &str) -> Vec<&str> {
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
 fn paint_text_run(
     origin: Point<Pixels>,
     frame: &Frame,
@@ -1262,62 +1621,135 @@ fn paint_text_run(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if run.rgba[3] == 0 {
+    if run.rgba[3] == 0
+        || !run.font_size.is_finite()
+        || run.font_size <= 0.0
+        || run.rect[2] <= 0.0
+        || run.rect[3] <= 0.0
+    {
         return;
     }
     let text = run.text(&frame.text);
     if text.is_empty() {
         return;
     }
-    let mut font = window.text_style().font();
-    font.weight = match run.face {
-        1 => FontWeight::MEDIUM,
-        2 => FontWeight::SEMIBOLD,
-        3 => FontWeight::BOLD,
-        5 => FontWeight::LIGHT,
-        _ => FontWeight::NORMAL,
-    };
-    if run.face == 4 || run.face == 6 {
-        font.family = "monospace".into();
-    }
-    let font_size = px(run.font_size.max(1.0));
+    let size_pt = run.font_size.max(6.0);
+    let mono_family = blood_face_is_mono(run.face).then(|| resolve_gpui_mono_family(window));
+    let font = blood_font_for_gpui(window.text_style().font(), run.face, size_pt, mono_family);
+    let font_size = px(size_pt);
     let color = srgb_to_hsla([
         f32::from(run.rgba[0]) / 255.0,
         f32::from(run.rgba[1]) / 255.0,
         f32::from(run.rgba[2]) / 255.0,
         f32::from(run.rgba[3]) / 255.0,
     ]);
-    let gpui_run = GpuiRun {
-        len: text.len(),
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped =
-        window
-            .text_system()
-            .shape_line(text.to_owned().into(), font_size, &[gpui_run], None);
-    let pos = point(
-        origin.x + px(run.rect[0] + run.shift[0]),
-        origin.y + px(run.rect[1] + run.shift[1]),
-    );
-    let line_height = px(run.rect[3].max(run.font_size * 1.2));
+    let is_trim_cap = (run.align & RUN_TRIM_CAP) != 0;
+    let is_multiline = (!is_trim_cap && run.rect[3] > size_pt * 2.2) || text.contains('\n');
     let (align, align_width) = match run.align_kind() {
         1 => (TextAlign::Center, Some(px(run.rect[2].max(0.0)))),
         2 => (TextAlign::Right, Some(px(run.rect[2].max(0.0)))),
         _ => (TextAlign::Left, None),
     };
+    let base_x = origin.x + px(run.rect[0] + run.shift[0]);
+    let base_y = origin.y + px(run.rect[1] + run.shift[1]);
+    let font_id = window.text_system().resolve_font(&font);
+    let cap_height = window.text_system().cap_height(font_id, font_size);
+    let natural_pitch = px((f32::from(window.text_system().ascent(font_id, font_size))
+        + f32::from(window.text_system().descent(font_id, font_size)).abs())
+    .max(size_pt * 1.15));
+    let mut paint_all = |window: &mut Window| {
+        if is_multiline {
+            let wrap_width = px(run.rect[2].max(1.0));
+            let mut cur_y = base_y;
+            for raw_line in split_text_run_lines(text) {
+                if raw_line.is_empty() {
+                    cur_y += natural_pitch;
+                    continue;
+                }
+                let gpui_run = GpuiRun {
+                    len: raw_line.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                if let Ok(wrapped_lines) = window.text_system().shape_text(
+                    raw_line.to_owned().into(),
+                    font_size,
+                    &[gpui_run],
+                    Some(wrap_width),
+                    None,
+                ) {
+                    for wrapped in wrapped_lines {
+                        let _ = wrapped.paint(
+                            point(base_x, cur_y),
+                            natural_pitch,
+                            align,
+                            None,
+                            window,
+                            cx,
+                        );
+                        cur_y += natural_pitch * (wrapped.wrap_boundaries.len() + 1) as f32;
+                    }
+                } else {
+                    let fallback_run = GpuiRun {
+                        len: raw_line.len(),
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        raw_line.to_owned().into(),
+                        font_size,
+                        &[fallback_run],
+                        None,
+                    );
+                    let _ = shaped.paint(
+                        point(base_x, cur_y),
+                        natural_pitch,
+                        align,
+                        align_width,
+                        window,
+                        cx,
+                    );
+                    cur_y += natural_pitch;
+                }
+            }
+        } else {
+            let gpui_run = GpuiRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                text.to_owned().into(),
+                font_size,
+                &[gpui_run],
+                None,
+            );
+            let line_height = px(run.rect[3].max(1.0));
+            let y_adjust = if is_trim_cap && f32::from(cap_height) > 0.0 {
+                (cap_height - (shaped.ascent - shaped.descent)) * 0.5
+            } else {
+                px(0.0)
+            };
+            let pos = point(base_x, base_y + y_adjust);
+            let _ = shaped.paint(pos, line_height, align, align_width, window, cx);
+        }
+    };
     if run.has_clip() {
         let mask = ContentMask {
             bounds: rect_to_bounds(origin, run.clip),
         };
-        window.with_content_mask(Some(mask), |window| {
-            let _ = shaped.paint(pos, line_height, align, align_width, window, cx);
-        });
+        window.with_content_mask(Some(mask), paint_all);
     } else {
-        let _ = shaped.paint(pos, line_height, align, align_width, window, cx);
+        paint_all(window);
     }
 }
 
@@ -1380,5 +1812,138 @@ mod tests {
         assert_eq!(utf16_to_utf8_offset(s, 10), 18);
         assert_eq!(utf8_to_utf16_offset(s, 13), 7);
         assert_eq!(utf8_to_utf16_offset(s, 17), 9);
+    }
+
+    #[test]
+    fn split_text_run_lines_strips_newlines_for_gpui_shape_line() {
+        let lines = split_text_run_lines("Line one\r\nLine two\n\nLine four");
+        assert_eq!(lines, vec!["Line one", "Line two", "", "Line four"]);
+        for line in lines {
+            assert!(!line.contains('\n') && !line.contains('\r'));
+        }
+    }
+
+    #[test]
+    fn gpui_ctrl_maps_to_blood_super_on_non_macos_and_printable_key_guard_works() {
+        let ctrl_mods = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let mapped = gpui_mods_to_blood(ctrl_mods);
+        #[cfg(target_os = "macos")]
+        assert_eq!(mapped, keys::MOD_CTRL);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(mapped, keys::MOD_SUPER);
+
+        let printable = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: "a".to_owned(),
+                key_char: Some("a".to_owned()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        assert!(is_gpui_printable_key(&printable));
+
+        let shortcut = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: ctrl_mods,
+                key: "c".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(!is_gpui_printable_key(&shortcut));
+
+        let escape = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: "escape".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(!is_gpui_printable_key(&escape));
+    }
+
+    #[test]
+    fn blood_font_for_gpui_maps_weights_windows_opsz_buckets_and_mono_faces() {
+        let base = gpui::font(".SystemUIFont");
+
+        let small = blood_font_for_gpui(base.clone(), 5, 11.0, None);
+        assert_eq!(small.weight, FontWeight::LIGHT);
+        #[cfg(target_os = "windows")]
+        assert_eq!(small.family.as_ref(), "Segoe UI Variable Small");
+
+        let body = blood_font_for_gpui(base.clone(), 0, 14.0, None);
+        assert_eq!(body.weight, FontWeight::NORMAL);
+        #[cfg(target_os = "windows")]
+        assert_eq!(body.family.as_ref(), "Segoe UI Variable Text");
+
+        let medium = blood_font_for_gpui(base.clone(), 1, 14.0, None);
+        assert_eq!(medium.weight, FontWeight::MEDIUM);
+
+        let semibold = blood_font_for_gpui(base.clone(), 2, 16.0, None);
+        assert_eq!(semibold.weight, FontWeight::SEMIBOLD);
+
+        let display = blood_font_for_gpui(base.clone(), 3, 24.0, None);
+        assert_eq!(display.weight, FontWeight::BOLD);
+        #[cfg(target_os = "windows")]
+        assert_eq!(display.family.as_ref(), "Segoe UI Variable Display");
+
+        let mono = blood_font_for_gpui(base.clone(), 4, 13.0, Some("Consolas"));
+        assert_eq!(mono.weight, FontWeight::NORMAL);
+        assert_eq!(mono.family.as_ref(), "Consolas");
+        assert!(mono.features.tag_value_list().is_empty());
+
+        let tmono = blood_font_for_gpui(base, 6, 13.0, Some("Cascadia Mono"));
+        assert_eq!(tmono.family.as_ref(), "Cascadia Mono");
+        assert_eq!(tmono.features.tag_value_list(), &[("tnum".to_owned(), 1)]);
+
+        let picked =
+            select_mono_family_from_installed(&["Arial".to_owned(), "Consolas".to_owned()]);
+        #[cfg(target_os = "windows")]
+        assert_eq!(picked, "Consolas");
+        let _ = picked;
+    }
+
+    #[test]
+    fn rounded_clip_corner_inheritance_and_stroke_clamping_trim_pill_ends() {
+        let capsule = ClipRect {
+            rect: [10.0, 20.0, 200.0, 20.0],
+            radii: [9.5, 9.5, 9.5, 9.5],
+        };
+        // Leftmost Hue band inherits TL/BL capsule radii, middle band stays square, rightmost inherits TR/BR.
+        assert_eq!(
+            inherit_rounded_clip_corners([10.0, 20.0, 34.0, 20.0], [0.0; 4], Some(capsule)),
+            [9.5, 0.0, 0.0, 9.5]
+        );
+        assert_eq!(
+            inherit_rounded_clip_corners([44.0, 20.0, 34.0, 20.0], [0.0; 4], Some(capsule)),
+            [0.0; 4]
+        );
+        assert_eq!(
+            inherit_rounded_clip_corners([176.0, 20.0, 34.0, 20.0], [0.0; 4], Some(capsule)),
+            [0.0, 9.5, 9.5, 0.0]
+        );
+
+        // Checkerboard horizontal stroke wholly inside the corner notch outside the capsule cap is
+        // trimmed away, while a stroke spanning past the cap edge is inset cleanly inside the chord.
+        assert!(
+            clamp_horizontal_stroke_to_rounded_clip([10.0, 24.0], [18.0, 24.0], 4.0, &capsule)
+                .is_none()
+        );
+        let (a, b) =
+            clamp_horizontal_stroke_to_rounded_clip([14.0, 24.0], [26.0, 24.0], 4.0, &capsule)
+                .expect("stroke extending into capsule body");
+        assert!(
+            a[0] >= 19.0,
+            "expected left edge inset inside capsule cap, got {}",
+            a[0]
+        );
+        assert_eq!(b[0], 26.0);
     }
 }
