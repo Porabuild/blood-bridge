@@ -35,7 +35,7 @@ INT_RANGES: dict[str, tuple[int, int]] = {
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 BUILTIN_WIDGET_TAGS = {1, 2, 3, 4}
-RESERVED_GENERATED_TYPES = {"RpcClient", "ModuleEvent", "WidgetMeta", "WIDGET_CATALOG"}
+RESERVED_GENERATED_TYPES = {"RpcClient", "ModuleEvent", "WidgetMeta", "WIDGET_CATALOG", "facade"}
 RESERVED_KEYWORDS = {
     # Shared Blood 0.0.25 & Rust 2024 strict/reserved keywords.
     "abstract", "as", "async", "await", "become", "box", "break", "catch",
@@ -448,6 +448,7 @@ def parse_schema_dict(
         if tag in seen_widget_tags:
             raise ValueError(f"Widget {name} tag {tag} collides with reserved or earlier tag")
         seen_widget_tags.add(tag)
+        claim_type(name, f"widget {name} facade alias")
         claim_type(f"{name}Props", f"widget {name} props")
         claim_type(f"{name}Builder", f"widget {name} builder")
         claim_const(f"KIND_{to_screaming_snake(name)}", f"widget {name}")

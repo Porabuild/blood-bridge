@@ -219,12 +219,20 @@ class BindgenTests(unittest.TestCase):
         self.assertIn("Canonical action button from Blood compiler map.", rust_a)
         self.assertIn("pub fn set_filter(", rust_a)
         self.assertIn("pub enum ModuleEvent", rust_a)
+        self.assertIn("pub mod facade {", rust_a)
+        self.assertIn("pub use super::ActionButtonBuilder as ActionButton;", rust_a)
+        self.assertIn("pub use super::ActionButtonProps;", rust_a)
 
     def test_negative_validation_catches_errors(self) -> None:
         bad_tag = json.loads(json.dumps(SAMPLE_SCHEMA))
         bad_tag["widgets"][0]["tag"] = 1  # collides with built-in KIND_STACK
         with self.assertRaises(ValueError):
             parse_schema_dict(bad_tag)
+
+        facade_collision = json.loads(json.dumps(SAMPLE_SCHEMA))
+        facade_collision["widgets"][0]["name"] = "Emphasis"  # collides with enum Emphasis in facade
+        with self.assertRaises(ValueError):
+            parse_schema_dict(facade_collision)
 
         missing_fn_map = {"sigs": []}
         with self.assertRaises(ValueError):

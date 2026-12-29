@@ -266,6 +266,35 @@ impl BloodBridgeView {
         self.now_ns
     }
 
+    /// Reconfigure appearance, display scale, render tier, or module payload and
+    /// synchronize GPUI `RenderImage`, clipboard, cursor, and wakeup scheduling.
+    pub fn configure(
+        &mut self,
+        dark: bool,
+        scale: f32,
+        tier: RenderTier,
+        cfg_payload: &[u8],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<Vec<BridgeEvent>, blood_bridge::BridgeError> {
+        let events = self.session.configure(dark, scale, tier, cfg_payload)?;
+        self.after_step(events.clone(), window, cx);
+        Ok(events)
+    }
+
+    /// Resize logical viewport bounds in points and synchronize GPUI host state.
+    pub fn resize(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<Vec<BridgeEvent>, blood_bridge::BridgeError> {
+        let events = self.session.resize(width, height)?;
+        self.after_step(events.clone(), window, cx);
+        Ok(events)
+    }
+
     /// Dispatch a typed binary RPC to Blood and refresh the GPUI view.
     pub fn rpc(
         &mut self,

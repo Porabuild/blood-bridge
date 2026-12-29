@@ -629,5 +629,26 @@ def generate_rust(schema: BridgeSchema) -> str:
             lines.append("    },")
         lines.append("];")
         lines.append("")
+        lines.append("/// Thin component-name facade re-exporting every generated widget builder,")
+        lines.append("/// prop record, enum, event, and catalog entry under its canonical name.")
+        lines.append("pub mod facade {")
+        facade_uses: list[str] = [
+            "    pub use super::WIDGET_CATALOG;",
+            "    pub use super::WidgetMeta;",
+        ]
+        if schema.events:
+            facade_uses.append("    pub use super::ModuleEvent;")
+        for e in schema.enums:
+            facade_uses.append(f"    pub use super::{e.name};")
+        for rec in schema.records:
+            facade_uses.append(f"    pub use super::{rec.name};")
+        for ev in schema.events:
+            facade_uses.append(f"    pub use super::{ev.name}Event;")
+        for w in schema.widgets:
+            facade_uses.append(f"    pub use super::{w.name}Builder as {w.name};")
+            facade_uses.append(f"    pub use super::{w.name}Props;")
+        lines.extend(sorted(facade_uses))
+        lines.append("}")
+        lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

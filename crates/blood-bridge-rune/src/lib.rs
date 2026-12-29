@@ -398,7 +398,7 @@ impl RuneBridgeSurface {
     pub fn view_interactive<S: 'static, F>(
         &self,
         key: &str,
-        get_surface: fn(&mut S) -> &mut RuneBridgeSurface,
+        get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
         slot_builder: F,
     ) -> El
     where
@@ -857,7 +857,7 @@ fn append_a11y_nodes(mut root: El, key: &str, frame: &Frame) -> El {
 /// into a state-held [`RuneBridgeSurface`].
 pub fn attach_bridge_input<S: 'static>(
     surface_el: El,
-    get_surface: fn(&mut S) -> &mut RuneBridgeSurface,
+    get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
 ) -> El {
     surface_el
         .focusable(true)
