@@ -1,0 +1,22 @@
+[package]
+name = "blood-bridge-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+description = "Generic Rune adapter for blood-bridge (Tier 1 O(1) Pixels GPU surface + Tier 2 POD vector painter, Portal overlays, WakeKey scheduling, cursor, IME, clipboard, and NativeSlot mounting)"
+
+[dependencies]
+blood-bridge = { path = "../blood-bridge" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd842ba4d8ebfe06e99ce02c7d44a562d170eea7", default-features = true }
+
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

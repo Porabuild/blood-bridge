@@ -1,0 +1,885 @@
+/// Generic `BridgeHost<Msg>` runtime backing both:
+/// - **Mode A** (Whole-Module Embed: any Blood `ui.App<Msg>` + fast native backend logic)
+/// - **Mode B** (Schema-Generated Binary Widget Protocol driven by `blood-bindgen`)
+///
+/// Supports dual-tier rendering:
+/// - **Tier 1 (`TIER_GPU_PIXELS`)**: Blood's native headless GPU renderer (`SurfaceMode.Headless`
+///   -> D3D12 / Metal / wgpu `present_offscreen` + tight BGRA8 `read_pixels`).
+/// - **Tier 2 (`TIER_VECTOR_POD`)**: Platform-independent POD display-list planes
+///   (`Quad`, `Tri`, `Stroke`, `TextRun`, `ClipRect`, `A11yNode`, `NativeSlot`).
+///
+/// Completely design-system-agnostic (zero dependency on any specific UI kit).
+namespace blood.bridge
+
+/// Queued semantic event pushed from Blood to the host during `step`, `edit`, or `rpc`.
+@derive(Copy)
+pub struct EventItem {
+    pub tag: u32
+    pub action_id: u32
+    pub payload_off: u32
+    pub payload_len: u32
+}
+
+/// Reusable typed binary event outbox drained non-destructively by the host.
+pub struct EventOutbox {
+    pub items: Vec<EventItem> = []
+    pub payload: Vec<u8> = []
+}
+
+pub fn EventOutbox.new() -> EventOutbox {
+    EventOutbox { items: [], payload: [] }
+}
+
+pub fn EventOutbox.clear(mut o: EventOutbox) {
+    o.items.clear()
+    o.payload.clear()
+}
+
+pub const MAX_OUTBOX_ITEMS: u64 = 1024u64
+pub const MAX_OUTBOX_BYTES: u64 = 262144u64
+
+pub fn EventOutbox.push(mut o: EventOutbox, tag: u32, action_id: u32, data: [u8]) {
+    let len = data.len()
+    if o.items.len() >= MAX_OUTBOX_ITEMS || o.payload.len() + len > MAX_OUTBOX_BYTES {
+        return
+    }
+    let off = o.payload.len().to_u32()
+    for i in 0..len {
+        o.payload.push(data[i])
+    }
+    o.items.push(EventItem {
+        tag
+        action_id
+        payload_off: off
+        payload_len: len.to_u32()
+    })
+}
+
+pub fn EventOutbox.push_str(mut o: EventOutbox, tag: u32, action_id: u32, text: str) {
+    let raw = std.bytes.of_str(text)
+    o.push(tag, action_id, raw.view_of())
+}
+
+/// Non-destructive drain: only items whose metadata and payload fit in `out_u32` / `out_payload`
+/// are removed; remaining items stay queued in order for the next drain call.
+pub fn EventOutbox.drain(mut o: EventOutbox, mut out_u32: [u32], mut out_payload: [u8]) -> u32 {
+    let total = o.items.len()
+    if total == 0u64 { return 0u32 }
+    let max_n = std.num.min(total, out_u32.len() / EVENT_STRIDE_U32)
+    let p_cap = out_payload.len()
+    let drained: u64 = 0u64
+    let p_used: u64 = 0u64
+    while drained < max_n {
+        let ev = o.items[drained]
+        let plen = ev.payload_len.to_u64()
+        if plen > 0u64 && p_used + plen > p_cap {
+            break
+        }
+        let src_off = ev.payload_off.to_u64()
+        let b: u64 = 0u64
+        while b < plen {
+            out_payload[p_used + b] = o.payload[src_off + b]
+            b += 1u64
+        }
+        let uo = drained * EVENT_STRIDE_U32
+        out_u32[uo + 0u64] = ev.tag
+        out_u32[uo + 1u64] = ev.action_id
+        out_u32[uo + 2u64] = if plen > 0u64 { p_used.to_u32() } else { 0u32 }
+        out_u32[uo + 3u64] = ev.payload_len
+        p_used += plen
+        drained += 1u64
+    }
+    if drained == total {
+        o.items.clear()
+        o.payload.clear()
+    } else if drained > 0u64 {
+        let rem_items: Vec<EventItem> = []
+        let rem_payload: Vec<u8> = []
+        let idx = drained
+        while idx < total {
+            let ev = o.items[idx]
+            let new_off = rem_payload.len().to_u32()
+            let plen = ev.payload_len.to_u64()
+            let src_off = ev.payload_off.to_u64()
+            let b: u64 = 0u64
+            while b < plen {
+                rem_payload.push(o.payload[src_off + b])
+                b += 1u64
+            }
+            rem_items.push(EventItem {
+                tag: ev.tag
+                action_id: ev.action_id
+                payload_off: new_off
+                payload_len: ev.payload_len
+            })
+            idx += 1u64
+        }
+        o.items = move rem_items
+        o.payload = move rem_payload
+    }
+    drained.to_u32()
+}
+
+/// Generic host session wrapping `ui.web.Surface<Msg>`, optional headless GPU `ui.Window`,
+/// `HostVTable` state (wakeup, cursor, IME, clipboard, intrinsic bounds), and binary events.
+pub struct BridgeHost<Msg> {
+    pub surface: ui.web.Surface<Msg>
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub dark: bool
+    pub tier: u32
+    pub last_now_ns: u64 = 0u64
+    pub frame_seq: u32 = 0u32
+    pub outbox: EventOutbox = EventOutbox {}
+    pub pending_clipboard: Option<str> = .None
+    pub last_header: BridgeHeader = BridgeHeader {}
+    pub gpu_win: Option<ui.Window> = .None
+    pub gpu_bgra: Vec<u8> = []
+    pub gpu_pixel_w: u32 = 0u32
+    pub gpu_pixel_h: u32 = 0u32
+    pub gpu_req_w: u32 = 0u32
+    pub gpu_req_h: u32 = 0u32
+    pub gpu_req_scale: u32 = 0u32
+    pub gpu_dirty: bool = true
+    pub pixel_seq: u32 = 0u32
+    pub pending_resize: bool = false
+    pub last_surface_presented: u64 = 0u64
+    pub last_rpc_reply: Vec<u8> = []
+}
+
+/// Open a new generic `BridgeHost<Msg>` in POD vector mode (zero OS window).
+/// Call `BridgeHost.set_render_tier` (or `open_with_gpu`) to attach a native headless GPU target.
+pub fn BridgeHost.open<Msg>(
+    width: f32,
+    height: f32,
+    scale: f32,
+    reduced_motion: bool,
+) -> BridgeHost<Msg> {
+    let w = clamp_dim(width, 640.0)
+    let h = clamp_dim(height, 420.0)
+    let sc = if scale == scale && scale >= 0.5 && scale <= 4.0 { scale } else { 1.0 }
+    let surf = ui.web.Surface.open_with_capacity<Msg>(512u64, w, h, reduced_motion)
+    surf.win.set_pixel_scale(sc)
+    BridgeHost<Msg> {
+        surface: move surf
+        width: w
+        height: h
+        scale: sc
+        dark: false
+        tier: TIER_VECTOR_POD
+    }
+}
+
+/// Close any attached headless GPU window and release owned buffers.
+pub fn BridgeHost.close<Msg>(mut host: BridgeHost<Msg>) needs { ui.WindowHost } {
+    host.close_gpu()
+}
+
+/// Release the Tier 1 headless GPU window and pixel buffer (safe to call repeatedly).
+pub fn BridgeHost.close_gpu<Msg>(mut host: BridgeHost<Msg>) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
+    if old is .Some(sh) {
+        sh.close()
+    }
+    host.gpu_bgra.clear()
+    host.gpu_pixel_w = 0u32
+    host.gpu_pixel_h = 0u32
+    host.gpu_req_w = 0u32
+    host.gpu_req_h = 0u32
+    host.gpu_req_scale = 0u32
+    host.gpu_dirty = true
+}
+
+/// Close a vector-only `BridgeHost<Msg>` without requiring `ui.WindowHost`.
+pub fn BridgeHost.close_pod<Msg>(mut host: BridgeHost<Msg>) {
+    host.gpu_bgra.clear()
+    host.gpu_pixel_w = 0u32
+    host.gpu_pixel_h = 0u32
+    host.gpu_req_w = 0u32
+    host.gpu_req_h = 0u32
+    host.gpu_req_scale = 0u32
+}
+
+priv fn ensure_gpu_window<Msg>(mut host: BridgeHost<Msg>) -> bool needs { ui.WindowHost } {
+    if host.tier != TIER_GPU_PIXELS {
+        host.close_gpu()
+        return false
+    }
+    let backing: ui.BackingScale = if host.scale >= 1.5 { .Retina2x } else { .Scale1x }
+    let target_scale: u32 = if host.scale >= 1.5 { 2u32 } else { 1u32 }
+    let req_w = std.num.max<u32>(1u32, (host.width + 0.5).to_u32())
+    let req_h = std.num.max<u32>(1u32, (host.height + 0.5).to_u32())
+    let need_reopen = true
+    if host.gpu_win is .Some(sh) {
+        if sh.is_open()
+            && host.gpu_req_w == req_w
+            && host.gpu_req_h == req_h
+            && host.gpu_req_scale == target_scale
+        {
+            need_reopen = false
+        }
+    }
+    if need_reopen {
+        host.close_gpu()
+        let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
+        let opened = ui.Window.open(req_w.to_f32(), req_h.to_f32(), "blood.bridge", theme, ui.SurfaceMode.Headless { scale: backing })
+        if !opened.is_open() {
+            return false
+        }
+        let dim = opened.pixel_size()
+        host.gpu_pixel_w = dim.w
+        host.gpu_pixel_h = dim.h
+        host.gpu_req_w = req_w
+        host.gpu_req_h = req_h
+        host.gpu_req_scale = target_scale
+        let total_bytes = dim.w.to_u64() * dim.h.to_u64() * 4u64
+        host.gpu_bgra = Vec.filled<u8>(total_bytes, 0u8)
+        host.gpu_win = .Some(move opened)
+        host.gpu_dirty = true
+    }
+    true
+}
+
+/// Switch between `TIER_VECTOR_POD` (0) and `TIER_GPU_PIXELS` (1), updating dark/scale hints.
+pub fn BridgeHost.configure<Msg>(
+    mut host: BridgeHost<Msg>,
+    dark: bool,
+    scale: f32,
+    tier: u32,
+) {
+    let sc = if scale == scale && scale >= 0.5 && scale <= 4.0 { scale } else { host.scale }
+    let norm_tier = if tier == TIER_GPU_PIXELS { TIER_GPU_PIXELS } else { TIER_VECTOR_POD }
+    if host.dark != dark || host.scale != sc || host.tier != norm_tier {
+        host.dark = dark
+        host.scale = sc
+        host.tier = norm_tier
+        host.surface.win.set_pixel_scale(sc)
+        host.surface.shell.core.theme = if dark { .Dark } else { .Light }
+        host.surface.win.invalidate()
+        host.gpu_dirty = true
+    }
+}
+
+/// Resize the logical surface viewport in points.
+pub fn BridgeHost.resize<Msg>(mut host: BridgeHost<Msg>, width: f32, height: f32) {
+    let w = clamp_dim(width, host.width)
+    let h = clamp_dim(height, host.height)
+    if w != host.width || h != host.height {
+        host.width = w
+        host.height = h
+        host.pending_resize = true
+        host.surface.win.invalidate()
+        host.gpu_dirty = true
+    }
+}
+
+/// Push host OS clipboard text into Blood's scene clipboard (e.g. before Paste).
+pub fn BridgeHost.set_clipboard<Msg>(mut host: BridgeHost<Msg>, text: str) {
+    host.surface.win.clipboard = text.clone()
+    host.surface.win.clipboard_dirty = false
+}
+
+/// Take pending clipboard text written by Blood's scene (Copy/Cut), clearing the dirty bit.
+pub fn BridgeHost.take_clipboard<Msg>(mut host: BridgeHost<Msg>) -> Option<str> {
+    let prev = std.mem.replace(mut host.pending_clipboard, Option<str>.None)
+    if prev is .Some(s) {
+        return .Some(move s)
+    }
+    if host.surface.win.clipboard_dirty {
+        host.surface.win.clipboard_dirty = false
+        return .Some(host.surface.win.clipboard.clone())
+    }
+    .None
+}
+
+/// Update active host IME preedit/marked text on the currently focused Blood field.
+pub fn BridgeHost.set_preedit<Msg>(
+    mut host: BridgeHost<Msg>,
+    utf8: [u8],
+    cursor_start: u32,
+    cursor_end: u32,
+) -> bool {
+    let fid = host.surface.win.eph.focus
+    if fid.is_none() { return false }
+    let changed = host.surface.win.eph.set_preedit(fid, utf8, cursor_start, cursor_end)
+    if changed {
+        host.surface.win.invalidate()
+        host.gpu_dirty = true
+    }
+    changed
+}
+
+/// Clear active host IME preedit text.
+pub fn BridgeHost.clear_preedit<Msg>(mut host: BridgeHost<Msg>) -> bool {
+    let cleared = host.surface.win.eph.clear_preedit()
+    if cleared {
+        host.surface.win.invalidate()
+        host.gpu_dirty = true
+    }
+    cleared
+}
+
+/// Non-destructive clipboard copy: copies pending clipboard bytes into `out` and
+/// returns the exact required byte length. Only clears `pending_clipboard` once
+/// the full UTF-8 string fits into `out` so a short buffer never truncates or splits UTF-8.
+pub fn BridgeHost.copy_clipboard<Msg>(mut host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
+    if host.pending_clipboard is .None && host.surface.win.clipboard_dirty {
+        host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
+        host.surface.win.clipboard_dirty = false
+    }
+    let copied_str = match host.pending_clipboard {
+        .Some(s) => s.clone()
+        .None => return 0u32
+    }
+    let raw = std.bytes.of_str(copied_str)
+    let needed = raw.len()
+    if out.len() < needed {
+        return needed.to_u32()
+    }
+    for i in 0..needed {
+        out[i] = raw[i]
+    }
+    host.pending_clipboard = .None
+    needed.to_u32()
+}
+
+/// Infer OS pointer cursor from hovered Blood control / editable field semantics.
+/// Guards against disabled/read-only controls and full-viewport modal backdrop buttons.
+priv fn infer_cursor<Msg>(s: ui.web.Surface<Msg>, view_w: f32, view_h: f32) -> u32 {
+    let hid = s.win.hovered()
+    if hid.is_none() { return CURSOR_DEFAULT }
+    if s.win.a11y.node(hid) is .Some(sem) {
+        if (sem.flags & ui.DISABLED) != 0u8 || (sem.flags & ui.READ_ONLY) != 0u8 {
+            return CURSOR_DEFAULT
+        }
+        // Full-viewport backdrop buttons should keep the default arrow cursor.
+        for ctrl in s.controls {
+            if ctrl.id == hid.bits
+                && ctrl.w >= view_w - 2.0
+                && ctrl.h >= view_h - 2.0
+                && sem.role == ui.engine.Role.Button
+            {
+                return CURSOR_DEFAULT
+            }
+        }
+        return match sem.role {
+            .TextField => CURSOR_TEXT
+            .Button | .Switch | .RadioButton | .ListItem => CURSOR_POINTER
+            _ => CURSOR_DEFAULT
+        }
+    }
+    for f in s.win.slab.v.fields {
+        let idx = f.node.to_u64()
+        if idx < s.win.slab.v.decl.id.len() && s.win.slab.v.decl.id[idx] == hid {
+            return if f.read_only { CURSOR_DEFAULT } else { CURSOR_TEXT }
+        }
+    }
+    CURSOR_DEFAULT
+}
+
+/// Compute the bounding box `(max_x, max_y)` of painted primitives for intrinsic `measure()`.
+priv fn measure_content_bounds<Msg>(s: ui.web.Surface<Msg>) -> (f32, f32) {
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    let quads = s.shell.core.fb.quads
+    for i in 0..quads.len() {
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        let rx = finite_or_zero(r[0u64]) + finite_or_zero(r[2u64])
+        let ry = finite_or_zero(r[1u64]) + finite_or_zero(r[3u64])
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+    for i in 0..s.runs.len() {
+        let r = std.simd.f32x4.to_array(s.runs[i].rect)
+        let rx = finite_or_zero(r[0u64]) + finite_or_zero(r[2u64])
+        let ry = finite_or_zero(r[1u64]) + finite_or_zero(r[3u64])
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+    for i in 0..s.controls.len() {
+        let a = s.controls[i]
+        let rx = finite_or_zero(a.x) + finite_or_zero(a.w)
+        let ry = finite_or_zero(a.y) + finite_or_zero(a.h)
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+    (max_x, max_y)
+}
+
+/// Build the 48-word `BridgeHeader` after a surface step or edit.
+priv fn build_header<Msg>(
+    mut host: BridgeHost<Msg>,
+    hdr: ui.web.FrameHeader,
+    gpu_ready: bool,
+) -> BridgeHeader {
+    if host.surface.win.clipboard_dirty {
+        host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
+        host.surface.win.clipboard_dirty = false
+    }
+    let flags: u32 = 0u32
+    let deadline_ns: u64 = 0u64
+    if hdr.quit {
+        flags = flags | FLAG_QUIT
+    } else {
+        if hdr.focus_ring { flags = flags | FLAG_RING }
+        if hdr.has_focus_value { flags = flags | FLAG_HAS_FOCUS_VALUE }
+        if hdr.has_modal { flags = flags | FLAG_MODAL }
+        match hdr.wakeup {
+            .Idle => ()
+            .At { deadline_ns: due } => {
+                flags = flags | FLAG_BUSY | FLAG_HAS_DEADLINE
+                deadline_ns = due
+            }
+            .Now => {
+                flags = flags | FLAG_BUSY | FLAG_ANIMATING
+            }
+        }
+    }
+    if host.pending_clipboard.is_some() {
+        flags = flags | FLAG_CLIPBOARD_DIRTY
+    }
+    let ime = host.surface.shell.core.ime_cursor
+    if ime.active != 0u32 {
+        flags = flags | FLAG_IME_ACTIVE
+    }
+    if host.surface.shell.core.cancel_ime {
+        flags = flags | FLAG_IME_CANCEL
+        host.surface.shell.core.cancel_ime = false
+    }
+    if gpu_ready && host.gpu_pixel_w > 0u32 && host.gpu_pixel_h > 0u32 {
+        flags = flags | FLAG_GPU_PIXELS_READY
+    }
+    let (cw, ch) = measure_content_bounds(host.surface)
+    host.frame_seq += 1u32
+    let fb = host.surface.shell.core.fb
+    let out = BridgeHeader {
+        flags
+        quads: fb.quads.len().to_u32()
+        tris: fb.tris.len().to_u32()
+        strokes: fb.strokes.len().to_u32()
+        runs: host.surface.runs.len().to_u32()
+        clips: fb.clips.len().to_u32()
+        a11y: host.surface.controls.len().to_u32()
+        slots: hdr.surfaces
+        text_bytes: hdr.text_bytes
+        name_bytes: hdr.name_bytes
+        events: host.outbox.items.len().to_u32()
+        event_bytes: host.outbox.payload.len().to_u32()
+        glass_layers: hdr.glass_layers
+        glyph_layers: hdr.glyph_layers
+        pixel_w: if gpu_ready { host.gpu_pixel_w } else { 0u32 }
+        pixel_h: if gpu_ready { host.gpu_pixel_h } else { 0u32 }
+        pixel_bytes: if gpu_ready { host.gpu_bgra.len().to_u32() } else { 0u32 }
+        pixel_format: if gpu_ready { PIXEL_FMT_BGRA8 } else { PIXEL_FMT_NONE }
+        wakeup_deadline_ns: deadline_ns
+        cursor_kind: infer_cursor(host.surface, host.width, host.height)
+        focus_id: hdr.focus
+        focus_rev: hdr.focus_rev
+        selection_anchor: hdr.selection_anchor
+        selection_caret: hdr.selection_caret
+        ime_x: finite_or_zero(ime.x)
+        ime_y: finite_or_zero(ime.y)
+        ime_w: finite_or_zero(ime.w)
+        ime_h: finite_or_zero(ime.h)
+        ime_sel_start: ime.sel_start
+        ime_sel_end: ime.sel_end
+        content_w: cw
+        content_h: ch
+        focus_value_at: hdr.focus_value_at
+        focus_value_len: hdr.focus_value_len
+        frame_seq: host.frame_seq
+        pixel_seq: if gpu_ready { host.pixel_seq } else { 0u32 }
+    }
+    host.last_header = move out
+    host.last_header
+}
+
+/// Step the POD surface (Tier 2 only; requires no `ui.WindowHost`).
+@inline
+pub fn BridgeHost.step_pod<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> BridgeHeader {
+    host.last_now_ns = now_ns
+    host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
+    let hdr = if kind == ui.engine.EV_RESIZE {
+        host.width = clamp_dim(a.to_f32() / 16.0, host.width)
+        host.height = clamp_dim(b.to_f32() / 16.0, host.height)
+        host.pending_resize = false
+        host.gpu_dirty = true
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
+    } else if host.pending_resize {
+        host.pending_resize = false
+        let rh = host.surface.step_with(
+            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
+            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw, on,
+        )
+        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on) }
+    } else {
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
+    }
+    build_header(mut host, hdr, false)
+}
+
+/// Step the surface with optional Tier 1 native headless GPU offscreen rendering.
+@inline
+pub fn BridgeHost.step_gpu<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> BridgeHeader needs { ui.WindowHost } {
+    host.last_now_ns = now_ns
+    host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
+    let prev_pres = host.surface.shell.core.presented
+    let hdr = if kind == ui.engine.EV_RESIZE {
+        host.width = clamp_dim(a.to_f32() / 16.0, host.width)
+        host.height = clamp_dim(b.to_f32() / 16.0, host.height)
+        host.pending_resize = false
+        host.gpu_dirty = true
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
+    } else if host.pending_resize {
+        host.pending_resize = false
+        let rh = host.surface.step_with(
+            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
+            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw, on,
+        )
+        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on) }
+    } else {
+        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
+    }
+    if host.surface.win.clipboard_dirty {
+        host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
+        host.surface.win.clipboard_dirty = false
+    }
+    let gpu_ready = false
+    if host.tier == TIER_GPU_PIXELS && !hdr.quit {
+        if ensure_gpu_window(mut host) {
+            let changed = host.gpu_dirty || host.surface.shell.core.presented != prev_pres || kind != 0u32
+            if changed {
+                let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
+                if taken is .Some(sh) {
+                    let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
+                    if (sh.core.theme is .Dark) != host.dark {
+                        let _ = sh.set_theme(theme)
+                    }
+                    host.surface.win.invalidate()
+                    let fk = host.surface.win.step_host_with(app, mut sh, draw)
+                    let active = !(fk is .Idle)
+                    if active || host.gpu_dirty {
+                        let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
+                        let count = host.gpu_bgra.len()
+                        if count > 0u64 {
+                            let buf = host.gpu_bgra.items.slice_mut(0u64, count)
+                            let n = sh.read_pixels(mut buf)
+                            if n == count {
+                                host.gpu_dirty = false
+                                host.pixel_seq += 1u32
+                            }
+                        }
+                    }
+                    host.gpu_win = .Some(move sh)
+                }
+            }
+            gpu_ready = !host.gpu_dirty && host.gpu_bgra.len() > 0u64
+        }
+    } else if host.gpu_win.is_some() {
+        host.close_gpu()
+    }
+    build_header(mut host, hdr, gpu_ready)
+}
+
+/// Route a committed text edit (`EDIT_SELECT..EDIT_COMMIT`) through Blood's `Surface.edit_with`.
+@inline
+pub fn BridgeHost.edit<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    id: u64,
+    time_ns: u64,
+    basis: u64,
+    command: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> bool {
+    let ok = host.surface.edit_with(mut app, id, time_ns, basis, command, anchor, caret, data, draw, on)
+    if ok {
+        host.gpu_dirty = true
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// POD plane exporters (flat scalar arrays matching `crates/blood-bridge`)
+// ---------------------------------------------------------------------------
+
+pub fn BridgeHost.read_quads<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let quads = host.surface.shell.core.fb.quads
+    let max_n = std.num.min(out_f32.len() / QUAD_STRIDE_F32, out_u32.len() / QUAD_STRIDE_U32)
+    let n = std.num.min(quads.len(), max_n)
+    for i in 0..n {
+        let q = quads[i]
+        let rect = std.simd.f32x4.to_array(q.rect)
+        let clip_raw = std.simd.f32x4.to_array(q.clip)
+        let clip = sanitize_clip(clip_raw[0u64], clip_raw[1u64], clip_raw[2u64], clip_raw[3u64])
+        let radii = std.simd.f16x4.to_array(q.radii)
+        let border = std.simd.f16x4.to_array(q.border)
+        let fill = std.simd.f16x4.to_array(q.fill)
+        let sec = std.simd.f16x4.to_array(q.second_ink)
+        let sh = std.simd.f16x4.to_array(q.shadow)
+        let o = i * QUAD_STRIDE_F32
+        out_f32[o + 0u64] = finite_or_zero(rect[0u64])
+        out_f32[o + 1u64] = finite_or_zero(rect[1u64])
+        out_f32[o + 2u64] = finite_or_zero(rect[2u64])
+        out_f32[o + 3u64] = finite_or_zero(rect[3u64])
+        out_f32[o + 4u64] = clip[0u64]
+        out_f32[o + 5u64] = clip[1u64]
+        out_f32[o + 6u64] = clip[2u64]
+        out_f32[o + 7u64] = clip[3u64]
+        out_f32[o + 8u64] = finite_or_zero(radii[0u64].to_f32())
+        out_f32[o + 9u64] = finite_or_zero(radii[1u64].to_f32())
+        out_f32[o + 10u64] = finite_or_zero(radii[2u64].to_f32())
+        out_f32[o + 11u64] = finite_or_zero(radii[3u64].to_f32())
+        out_f32[o + 12u64] = finite_or_zero(border[0u64].to_f32())
+        out_f32[o + 13u64] = finite_or_zero(fill[0u64].to_f32())
+        out_f32[o + 14u64] = finite_or_zero(fill[1u64].to_f32())
+        out_f32[o + 15u64] = finite_or_zero(fill[2u64].to_f32())
+        out_f32[o + 16u64] = finite_or_zero(fill[3u64].to_f32())
+        out_f32[o + 17u64] = finite_or_zero(sec[0u64].to_f32())
+        out_f32[o + 18u64] = finite_or_zero(sec[1u64].to_f32())
+        out_f32[o + 19u64] = finite_or_zero(sec[2u64].to_f32())
+        out_f32[o + 20u64] = finite_or_zero(sec[3u64].to_f32())
+        out_f32[o + 21u64] = finite_or_zero(sh[0u64].to_f32())
+        out_f32[o + 22u64] = finite_or_zero(sh[1u64].to_f32())
+        let uo = i * QUAD_STRIDE_U32
+        out_u32[uo + 0u64] = q.flags
+        out_u32[uo + 1u64] = q.kind
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_tris<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let tris = host.surface.shell.core.fb.tris
+    let max_n = std.num.min(out_f32.len() / TRI_STRIDE_F32, out_u32.len() / TRI_STRIDE_U32)
+    let n = std.num.min(tris.len(), max_n)
+    for i in 0..n {
+        let tr = tris[i]
+        let a = std.simd.f32x2.to_array(tr.a)
+        let b = std.simd.f32x2.to_array(tr.b)
+        let c = std.simd.f32x2.to_array(tr.c)
+        let ia = std.simd.f16x4.to_array(tr.ink_a)
+        let ib = std.simd.f16x4.to_array(tr.ink_b)
+        let ic = std.simd.f16x4.to_array(tr.ink_c)
+        let meta = std.simd.u32x4.to_array(tr.meta)
+        let o = i * TRI_STRIDE_F32
+        out_f32[o + 0u64] = finite_or_zero(a[0u64])
+        out_f32[o + 1u64] = finite_or_zero(a[1u64])
+        out_f32[o + 2u64] = finite_or_zero(b[0u64])
+        out_f32[o + 3u64] = finite_or_zero(b[1u64])
+        out_f32[o + 4u64] = finite_or_zero(c[0u64])
+        out_f32[o + 5u64] = finite_or_zero(c[1u64])
+        out_f32[o + 6u64] = finite_or_zero(ia[0u64].to_f32())
+        out_f32[o + 7u64] = finite_or_zero(ia[1u64].to_f32())
+        out_f32[o + 8u64] = finite_or_zero(ia[2u64].to_f32())
+        out_f32[o + 9u64] = finite_or_zero(ia[3u64].to_f32())
+        out_f32[o + 10u64] = finite_or_zero(ib[0u64].to_f32())
+        out_f32[o + 11u64] = finite_or_zero(ib[1u64].to_f32())
+        out_f32[o + 12u64] = finite_or_zero(ib[2u64].to_f32())
+        out_f32[o + 13u64] = finite_or_zero(ib[3u64].to_f32())
+        out_f32[o + 14u64] = finite_or_zero(ic[0u64].to_f32())
+        out_f32[o + 15u64] = finite_or_zero(ic[1u64].to_f32())
+        out_f32[o + 16u64] = finite_or_zero(ic[2u64].to_f32())
+        out_f32[o + 17u64] = finite_or_zero(ic[3u64].to_f32())
+        let uo = i * TRI_STRIDE_U32
+        out_u32[uo + 0u64] = meta[0u64]
+        out_u32[uo + 1u64] = meta[1u64]
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_strokes<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let strokes = host.surface.shell.core.fb.strokes
+    let max_n = std.num.min(out_f32.len() / STROKE_STRIDE_F32, out_u32.len() / STROKE_STRIDE_U32)
+    let n = std.num.min(strokes.len(), max_n)
+    for i in 0..n {
+        let st = strokes[i]
+        let ctrl = std.simd.f32x4.to_array(st.ctrl)
+        let end_w = std.simd.f32x4.to_array(st.end_w)
+        let ink = std.simd.f16x4.to_array(st.ink)
+        let meta = std.simd.u32x4.to_array(st.meta)
+        let o = i * STROKE_STRIDE_F32
+        out_f32[o + 0u64] = finite_or_zero(ctrl[0u64])
+        out_f32[o + 1u64] = finite_or_zero(ctrl[1u64])
+        out_f32[o + 2u64] = finite_or_zero(ctrl[2u64])
+        out_f32[o + 3u64] = finite_or_zero(ctrl[3u64])
+        out_f32[o + 4u64] = finite_or_zero(end_w[0u64])
+        out_f32[o + 5u64] = finite_or_zero(end_w[1u64])
+        out_f32[o + 6u64] = finite_or_zero(end_w[2u64])
+        out_f32[o + 7u64] = finite_or_zero(ink[0u64].to_f32())
+        out_f32[o + 8u64] = finite_or_zero(ink[1u64].to_f32())
+        out_f32[o + 9u64] = finite_or_zero(ink[2u64].to_f32())
+        out_f32[o + 10u64] = finite_or_zero(ink[3u64].to_f32())
+        let uo = i * STROKE_STRIDE_U32
+        out_u32[uo + 0u64] = meta[3u64]
+        out_u32[uo + 1u64] = meta[0u64]
+        out_u32[uo + 2u64] = meta[2u64]
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_clips<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32]) -> u32 {
+    let clips = host.surface.shell.core.fb.clips
+    let max_n = out_f32.len() / CLIP_STRIDE_F32
+    let n = std.num.min(clips.len(), max_n)
+    for i in 0..n {
+        let c = clips[i]
+        let rect = std.simd.f32x4.to_array(c.rect)
+        let radii = std.simd.f32x4.to_array(c.radii)
+        let o = i * CLIP_STRIDE_F32
+        out_f32[o + 0u64] = finite_or_zero(rect[0u64])
+        out_f32[o + 1u64] = finite_or_zero(rect[1u64])
+        out_f32[o + 2u64] = finite_or_zero(rect[2u64])
+        out_f32[o + 3u64] = finite_or_zero(rect[3u64])
+        out_f32[o + 4u64] = finite_or_zero(radii[0u64])
+        out_f32[o + 5u64] = finite_or_zero(radii[1u64])
+        out_f32[o + 6u64] = finite_or_zero(radii[2u64])
+        out_f32[o + 7u64] = finite_or_zero(radii[3u64])
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_runs<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let runs = host.surface.runs
+    let max_n = std.num.min(out_f32.len() / RUN_STRIDE_F32, out_u32.len() / RUN_STRIDE_U32)
+    let n = std.num.min(runs.len(), max_n)
+    for i in 0..n {
+        let r = runs[i]
+        let rect = std.simd.f32x4.to_array(r.rect)
+        let clip_raw = std.simd.f32x4.to_array(r.clip)
+        let clip = sanitize_clip(clip_raw[0u64], clip_raw[1u64], clip_raw[2u64], clip_raw[3u64])
+        let shift = std.simd.f32x2.to_array(r.shift)
+        let fo = i * RUN_STRIDE_F32
+        out_f32[fo + 0u64] = finite_or_zero(rect[0u64])
+        out_f32[fo + 1u64] = finite_or_zero(rect[1u64])
+        out_f32[fo + 2u64] = finite_or_zero(rect[2u64])
+        out_f32[fo + 3u64] = finite_or_zero(rect[3u64])
+        out_f32[fo + 4u64] = clip[0u64]
+        out_f32[fo + 5u64] = clip[1u64]
+        out_f32[fo + 6u64] = clip[2u64]
+        out_f32[fo + 7u64] = clip[3u64]
+        out_f32[fo + 8u64] = finite_or_zero(shift[0u64])
+        out_f32[fo + 9u64] = finite_or_zero(shift[1u64])
+        out_f32[fo + 10u64] = r.size_milli.to_f32() / 16.0
+        let uo = i * RUN_STRIDE_U32
+        out_u32[uo + 0u64] = r.byte_off
+        out_u32[uo + 1u64] = r.byte_len
+        out_u32[uo + 2u64] = (r.rgba[0u64].to_u32() << 24u32) | (r.rgba[1u64].to_u32() << 16u32) | (r.rgba[2u64].to_u32() << 8u32) | r.rgba[3u64].to_u32()
+        out_u32[uo + 3u64] = (r.face.to_u32() << 8u32) | r.align.to_u32()
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_text<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
+    let len = out.len()
+    host.surface.copy_text(mut out[0u64..len])
+}
+
+pub fn BridgeHost.read_names<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
+    let len = out.len()
+    host.surface.copy_names(mut out[0u64..len])
+}
+
+pub fn BridgeHost.read_a11y<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let nodes = host.surface.controls
+    let max_n = std.num.min(out_f32.len() / A11Y_STRIDE_F32, out_u32.len() / A11Y_STRIDE_U32)
+    let n = std.num.min(nodes.len(), max_n)
+    for i in 0..n {
+        let a = nodes[i]
+        let fo = i * A11Y_STRIDE_F32
+        out_f32[fo + 0u64] = finite_or_zero(a.x)
+        out_f32[fo + 1u64] = finite_or_zero(a.y)
+        out_f32[fo + 2u64] = finite_or_zero(a.w)
+        out_f32[fo + 3u64] = finite_or_zero(a.h)
+        let uo = i * A11Y_STRIDE_U32
+        out_u32[uo + 0u64] = a.label_at
+        out_u32[uo + 1u64] = a.label_len
+        out_u32[uo + 2u64] = a.value_at
+        out_u32[uo + 3u64] = a.value_len
+        out_u32[uo + 4u64] = a.role.to_u32()
+        out_u32[uo + 5u64] = a.flags.to_u32()
+    }
+    n.to_u32()
+}
+
+pub fn BridgeHost.read_slots<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
+    let slots = host.surface.surfaces
+    let max_n = std.num.min(out_f32.len() / SLOT_STRIDE_F32, out_u32.len() / SLOT_STRIDE_U32)
+    let n = std.num.min(slots.len(), max_n)
+    for i in 0..n {
+        let sl = slots[i]
+        let sclip = sanitize_clip(sl.clip_x, sl.clip_y, sl.clip_w, sl.clip_h)
+        let fo = i * SLOT_STRIDE_F32
+        out_f32[fo + 0u64] = finite_or_zero(sl.x)
+        out_f32[fo + 1u64] = finite_or_zero(sl.y)
+        out_f32[fo + 2u64] = finite_or_zero(sl.w)
+        out_f32[fo + 3u64] = finite_or_zero(sl.h)
+        out_f32[fo + 4u64] = finite_or_zero(sl.tl)
+        out_f32[fo + 5u64] = finite_or_zero(sl.tr)
+        out_f32[fo + 6u64] = finite_or_zero(sl.br)
+        out_f32[fo + 7u64] = finite_or_zero(sl.bl)
+        out_f32[fo + 8u64] = sclip[0u64]
+        out_f32[fo + 9u64] = sclip[1u64]
+        out_f32[fo + 10u64] = sclip[2u64]
+        out_f32[fo + 11u64] = sclip[3u64]
+        let uo = i * SLOT_STRIDE_U32
+        out_u32[uo + 0u64] = sl.slot_id
+        out_u32[uo + 1u64] = sl.flags
+    }
+    n.to_u32()
+}
+
+/// Copy cached Tier 1 offscreen GPU pixels (`PIXEL_FMT_BGRA8` or swizzled `PIXEL_FMT_RGBA8`).
+/// Returns bytes written (0 when Tier 1 GPU pixels are inactive or `out` is too small).
+pub fn BridgeHost.copy_pixels<Msg>(host: BridgeHost<Msg>, format: u32, mut out: [u8]) -> u32 {
+    let n = host.gpu_bgra.len()
+    if n == 0u64 || out.len() < n { return 0u32 }
+    if format == PIXEL_FMT_RGBA8 {
+        let px = n / 4u64
+        for i in 0..px {
+            let base = i * 4u64
+            out[base + 0u64] = host.gpu_bgra[base + 2u64]
+            out[base + 1u64] = host.gpu_bgra[base + 1u64]
+            out[base + 2u64] = host.gpu_bgra[base + 0u64]
+            out[base + 3u64] = host.gpu_bgra[base + 3u64]
+        }
+        return n.to_u32()
+    }
+    for i in 0..n {
+        out[i] = host.gpu_bgra[i]
+    }
+    n.to_u32()
+}
+
+/// Copy the most recent RPC reply buffer into `out`.
+pub fn BridgeHost.copy_rpc_reply<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
+    let n = std.num.min(host.last_rpc_reply.len(), out.len())
+    for i in 0..n {
+        out[i] = host.last_rpc_reply[i]
+    }
+    n.to_u32()
+}

@@ -1,0 +1,21 @@
+[package]
+name = "blood-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+description = "Generic Blood-to-native UI & fast-backend FFI runtime, typed binary codec, HostVTable, and dual-tier frame transport"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

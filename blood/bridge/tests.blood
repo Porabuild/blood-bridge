@@ -1,0 +1,134 @@
+/// Unit tests for `blood.bridge` binary codec, event outbox, and generic `BridgeHost`.
+namespace blood.bridge
+
+test "BinWriter and BinReader round-trip scalars, floats, Unicode, and embedded NULs" {
+    let w = BinWriter.new()
+    w.write_u8(0xABu8)
+    w.write_bool(true)
+    w.write_bool(false)
+    w.write_u16(0x1234u16)
+    w.write_u32(0xDEADBEEFu32)
+    w.write_i32(-424242)
+    w.write_u64(0x0123456789ABCDEFu64)
+    w.write_i64(-9876543210123)
+    w.write_f32(3.5)
+    w.write_f64(-12345.625)
+    let raw_with_nul: [u8; 5] = [65u8, 0u8, 9u8, 10u8, 90u8]
+    w.write_bytes(raw_with_nul)
+    w.write_str("Hello\tWorld\nПривіт 🌸")
+
+    let data = w.bytes.view_of()
+    let r = BinReader.new()
+    assert r.read_u8(data) == .Some(0xABu8)
+    assert r.read_bool(data) == .Some(true)
+    assert r.read_bool(data) == .Some(false)
+    assert r.read_u16(data) == .Some(0x1234u16)
+    assert r.read_u32(data) == .Some(0xDEADBEEFu32)
+    assert r.read_i32(data) == .Some(-424242)
+    assert r.read_u64(data) == .Some(0x0123456789ABCDEFu64)
+    assert r.read_i64(data) == .Some(-9876543210123)
+    assert r.read_f32(data) == .Some(3.5)
+    assert r.read_f64(data) == .Some(-12345.625)
+    let .Some(got_bytes) = r.read_bytes(data) else { assert false; return }
+    assert got_bytes.len() == 5u64
+    assert got_bytes[0u64] == 65u8 && got_bytes[1u64] == 0u8 && got_bytes[4u64] == 90u8
+    assert r.read_str(data) == .Some("Hello\tWorld\nПривіт 🌸")
+    assert r.is_eof(data)
+    // Truncated read after EOF returns .None without trapping.
+    assert r.read_u32(data) is .None
+}
+
+test "EventOutbox non-destructive partial drain preserves order and remaining payloads" {
+    let outbox = EventOutbox.new()
+    outbox.push_str(1u32, 10u32, "alpha")
+    outbox.push_str(2u32, 20u32, "beta-payload")
+    outbox.push_str(3u32, 30u32, "gamma")
+
+    // Payload buffer fits only the first item (5 bytes), not item 2 (12 bytes).
+    let u = [0u32; 12]
+    let p = [0u8; 8]
+    let n1 = outbox.drain(mut u, mut p)
+    assert n1 == 1u32
+    assert u[0u64] == 1u32 && u[1u64] == 10u32 && u[2u64] == 0u32 && u[3u64] == 5u32
+    assert outbox.items.len() == 2u64
+
+    // Drain the remaining two items cleanly.
+    let p2 = [0u8; 64]
+    let n2 = outbox.drain(mut u, mut p2)
+    assert n2 == 2u32
+    assert u[0u64] == 2u32 && u[1u64] == 20u32 && u[3u64] == 12u32
+    assert u[4u64] == 3u32 && u[5u64] == 30u32 && u[7u64] == 5u32
+    assert outbox.items.len() == 0u64
+    assert outbox.payload.len() == 0u64
+}
+
+@derive(Copy)
+priv enum DemoMsg {
+    Tap
+}
+
+@derive(Copy)
+priv struct DemoApp {
+    clicks: u32 = 0u32
+}
+
+priv fn draw_demo(app: DemoApp, mut v: ui.View<DemoMsg>) {
+    v.col("root", ui.Box { w: .Fixed(320.0), h: .Fixed(120.0), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+        v.button("tap", "Clicks: ${app.clicks}", DemoMsg.Tap)
+        v.surface("slot", 7u32, .Fixed(120.0), .Fixed(40.0))
+    }
+}
+
+priv fn on_demo(mut app: DemoApp, move msg: DemoMsg, move cmds: ui.Cmds<DemoMsg>) -> ui.Cmds<DemoMsg> {
+    match msg {
+        .Tap => { app.clicks += 1u32 }
+    }
+    move cmds
+}
+
+test "BridgeHost steps generic Blood app, exports POD planes, NativeSlots, cursor, clipboard, and header" {
+    let host = BridgeHost.open<DemoMsg>(360.0, 200.0, 1.0, true)
+    let app = DemoApp {}
+    let hdr = host.step_pod(mut app, 1000000u64, 0u32, 0u32, 0, 0, draw_demo, on_demo)
+    assert hdr.quads > 0u32
+    assert hdr.runs > 0u32
+    assert hdr.a11y >= 1u32
+    assert hdr.slots == 1u32
+    assert hdr.content_w > 0.0 && hdr.content_h > 0.0
+
+    let raw_hdr = [0u32; 48]
+    assert write_header(hdr, mut raw_hdr) == 1u32
+    assert raw_hdr[0u64] == BRIDGE_ABI_VERSION
+    assert raw_hdr[8u64] == 1u32 // slots
+
+    // Read a11y button bounds, hover it to verify CURSOR_POINTER, then click it.
+    let af = [0.0f32; 16]
+    let au = [0u32; 24]
+    assert host.read_a11y(mut af, mut au) >= 1u32
+    let cx = ((af[0u64] + af[2u64] * 0.5) * 16.0).to_i32()
+    let cy = ((af[1u64] + af[3u64] * 0.5) * 16.0).to_i32()
+
+    let hdr_hover = host.step_pod(mut app, 2000000u64, ui.engine.EV_MOVE, 0u32, cx, cy, draw_demo, on_demo)
+    assert hdr_hover.cursor_kind == CURSOR_POINTER
+
+    let _ = host.step_pod(mut app, 3000000u64, ui.engine.EV_DOWN, 0u32, cx, cy, draw_demo, on_demo)
+    let _ = host.step_pod(mut app, 4000000u64, ui.engine.EV_UP, 0u32, cx, cy, draw_demo, on_demo)
+    assert app.clicks == 1u32
+
+    // Verify clipboard bidirectional sync.
+    host.set_clipboard("copied-from-host")
+    assert host.surface.win.clipboard == "copied-from-host"
+    host.surface.win.clipboard = "copied-from-blood"
+    host.surface.win.clipboard_dirty = true
+    let hdr_clip = host.step_pod(mut app, 5000000u64, 0u32, 0u32, 0, 0, draw_demo, on_demo)
+    assert (hdr_clip.flags & FLAG_CLIPBOARD_DIRTY) != 0u32
+    assert host.take_clipboard() == .Some("copied-from-blood")
+
+    // Verify NativeSlot placement export.
+    let sf = [0.0f32; 12]
+    let su = [0u32; 2]
+    assert host.read_slots(mut sf, mut su) == 1u32
+    assert su[0u64] == 7u32
+    assert sf[2u64] > 100.0 && sf[3u64] > 30.0
+    host.close_pod()
+}

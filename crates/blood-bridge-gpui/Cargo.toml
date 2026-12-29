@@ -1,0 +1,25 @@
+[package]
+name = "blood-bridge-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+description = "Generic GPUI 0.3.0 adapter for blood-bridge (Tier 1 cross-platform BGRA8 RenderImage surface + Tier 2 native vector painter, deferred overlays, keyed intrinsic measure, EntityInputHandler IME, cursor, clipboard, and NativeSlot mounting)"
+
+[dependencies]
+blood-bridge = { path = "../blood-bridge" }
+gpui = { version = "=0.3.0" }
+image = { version = "0.25.10", default-features = false }
+smallvec = "1.15"
+web-time = "=1.1.0"
+
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
