@@ -1391,17 +1391,161 @@ pub fn BridgeHost.read_tris<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut 
     n.to_u32()
 }
 
+/// Antiderivative of `sqrt(x^2 + d2)` for exact quadratic Bezier arc length (factor of 2 cancels),
+/// matching `win/shaders.hlsl` `bezier_speed_int`.
+priv fn bezier_speed_int(x: f32, d2: f32, eps: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + d2)
+    let sgn = if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+    let lt = if d2 > eps {
+        d2 * sgn * std.f32.ln(std.f32.max((x.abs() + r) / std.f32.sqrt(d2), 1.0))
+    } else {
+        0.0
+    }
+    0.5 * (x * r + lt)
+}
+
+/// Half-arc-length integral `int_0^t |a + x*b| dx` where `a = p1 - p0`, `b = p0 - 2*p1 + p2`,
+/// matching `win/shaders.hlsl` `bezier_arc_len`.
+priv fn bezier_arc_len(ax: f32, ay: f32, bx: f32, by: f32, t: f32) -> f32 {
+    let c2 = ax * ax + ay * ay
+    let a2 = bx * bx + by * by
+    if a2 <= 1.0e-4 * c2 {
+        let mx = ax + (0.5 * t) * bx
+        let my = ay + (0.5 * t) * by
+        return t * std.f32.sqrt(mx * mx + my * my)
+    }
+    let sa = std.f32.sqrt(a2)
+    let u0 = (ax * bx + ay * by) / sa
+    let u1 = u0 + sa * t
+    let d2 = std.f32.max(c2 - u0 * u0, 0.0)
+    let eps = 1.0e-10 * std.f32.max(c2, a2)
+    std.f32.max((bezier_speed_int(u1, d2, eps) - bezier_speed_int(u0, d2, eps)) / sa, 0.0)
+}
+
+/// Safeguarded Newton inversion of normalized arc-length fraction `target` in `(0, 1)` to
+/// quadratic Bezier parameter `t`, matching `win/shaders.hlsl` `bezier_t_for_s`.
+priv fn bezier_t_for_s(ax: f32, ay: f32, bx: f32, by: f32, total: f32, target: f32) -> f32 {
+    if target <= 0.0 || target >= 1.0 || total <= 1.0e-6 {
+        return target
+    }
+    let goal = target * total
+    let lo = 0.0
+    let hi = 1.0
+    let t = target
+    for _ in 0..6u64 {
+        let err = bezier_arc_len(ax, ay, bx, by, t) - goal
+        if err.abs() <= 1.0e-5 * total {
+            return t
+        }
+        if err < 0.0 { lo = t } else { hi = t }
+        let sx = ax + t * bx
+        let sy = ay + t * by
+        let spd = std.f32.sqrt(sx * sx + sy * sy)
+        let mid = 0.5 * (lo + hi)
+        let cand = if spd > 1.0e-5 { t - err / spd } else { mid }
+        t = if cand > lo && cand < hi { cand } else { mid }
+    }
+    t
+}
+
+/// Trim a `StrokeInst` to its `[s0, s1]` arc window (`st.arc[0..2]`),
+/// matching Blood's GPU `stroke_fs` (`Drift.Slide`, `Drift.Fill`, partial strokes)
+/// without changing the wire `STROKE_STRIDE_F32` layout. Returns `ok = false` when
+/// the visible window is collapsed (`s1 <= s0`).
+priv fn trim_stroke_window(
+    kind: u32,
+    ctrl: [f32; 4],
+    end_w: [f32; 4],
+    s0_raw: f32,
+    s1_raw: f32,
+) -> (bool, [f32; 4], [f32; 4]) {
+    let s0 = if s0_raw.is_finite() { ui.clamp01(s0_raw) } else { 0.0 }
+    let s1 = if s1_raw.is_finite() { ui.clamp01(s1_raw) } else { 1.0 }
+    if s0 <= 0.0005 && s1 >= 0.9995 {
+        return (true, ctrl, end_w)
+    }
+    if s1 <= s0 + 0.0001 {
+        return (false, ctrl, end_w)
+    }
+    if kind == ui.engine.STROKE_ARC {
+        let a0 = ctrl[2u64]
+        let sweep = ctrl[3u64] - a0
+        return (true, [ctrl[0u64], ctrl[1u64], a0 + sweep * s0, a0 + sweep * s1], end_w)
+    }
+    if kind == ui.engine.STROKE_BEZIER {
+        // Convert normalized arc-length fractions s0/s1 to curve parameters t0/t1 before
+        // quadratic de Casteljau subdivision, matching `win/shaders.hlsl` stroke_fs.
+        let p0x = ctrl[0u64]
+        let p0y = ctrl[1u64]
+        let p1x = ctrl[2u64]
+        let p1y = ctrl[3u64]
+        let p2x = end_w[0u64]
+        let p2y = end_w[1u64]
+        let bax = p1x - p0x
+        let bay = p1y - p0y
+        let bbx = p0x - 2.0 * p1x + p2x
+        let bby = p0y - 2.0 * p1y + p2y
+        let ba2 = bax * bax + bay * bay
+        let bb2 = bbx * bbx + bby * bby
+        let t0 = s0
+        let t1 = s1
+        if bb2 > 1.0e-4 * ba2 {
+            let total = bezier_arc_len(bax, bay, bbx, bby, 1.0)
+            if total > 1.0e-6 {
+                t0 = bezier_t_for_s(bax, bay, bbx, bby, total, s0)
+                t1 = bezier_t_for_s(bax, bay, bbx, bby, total, s1)
+            }
+        }
+        let q0x = p0x + (p1x - p0x) * t0
+        let q0y = p0y + (p1y - p0y) * t0
+        let r1x = p1x + (p2x - p1x) * t0
+        let r1y = p1y + (p2y - p1y) * t0
+        let ax = q0x + (r1x - q0x) * t0
+        let ay = q0y + (r1y - q0y) * t0
+        let denom = 1.0 - t0
+        let u = if denom > 1.0e-5 { ui.clamp01((t1 - t0) / denom) } else { 1.0 }
+        let cx = ax + (r1x - ax) * u
+        let cy = ay + (r1y - ay) * u
+        let bx = r1x + (p2x - r1x) * u
+        let by = r1y + (p2y - r1y) * u
+        let ex = cx + (bx - cx) * u
+        let ey = cy + (by - cy) * u
+        return (true, [ax, ay, cx, cy], [ex, ey, end_w[2u64], end_w[3u64]])
+    }
+    let x0 = ctrl[0u64]
+    let y0 = ctrl[1u64]
+    let x1 = end_w[0u64]
+    let y1 = end_w[1u64]
+    let ax = x0 + (x1 - x0) * s0
+    let ay = y0 + (y1 - y0) * s0
+    let ex = x0 + (x1 - x0) * s1
+    let ey = y0 + (y1 - y0) * s1
+    let mx = 0.5 * (ax + ex)
+    let my = 0.5 * (ay + ey)
+    (true, [ax, ay, mx, my], [ex, ey, end_w[2u64], end_w[3u64]])
+}
+
 pub fn BridgeHost.read_strokes<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
     let strokes = host.surface.shell.core.fb.strokes
     let max_n = std.num.min(out_f32.len() / STROKE_STRIDE_F32, out_u32.len() / STROKE_STRIDE_U32)
-    let n = std.num.min(strokes.len(), max_n)
-    for i in 0..n {
+    let written: u64 = 0u64
+    for i in 0..strokes.len() {
+        if written >= max_n { break }
         let st = strokes[i]
-        let ctrl = std.simd.f32x4.to_array(st.ctrl)
-        let end_w = std.simd.f32x4.to_array(st.end_w)
-        let ink = std.simd.f16x4.to_array(st.ink)
         let meta = std.simd.u32x4.to_array(st.meta)
-        let o = i * STROKE_STRIDE_F32
+        let arc = std.simd.f16x4.to_array(st.arc)
+        let ctrl_raw = std.simd.f32x4.to_array(st.ctrl)
+        let end_raw = std.simd.f32x4.to_array(st.end_w)
+        let (ok, ctrl, end_w) = trim_stroke_window(
+            meta[3u64],
+            ctrl_raw,
+            end_raw,
+            arc[0u64].to_f32(),
+            arc[1u64].to_f32(),
+        )
+        if !ok { continue }
+        let ink = std.simd.f16x4.to_array(st.ink)
+        let o = written * STROKE_STRIDE_F32
         out_f32[o + 0u64] = finite_or_zero(ctrl[0u64])
         out_f32[o + 1u64] = finite_or_zero(ctrl[1u64])
         out_f32[o + 2u64] = finite_or_zero(ctrl[2u64])
@@ -1413,12 +1557,78 @@ pub fn BridgeHost.read_strokes<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], m
         out_f32[o + 8u64] = finite_or_zero(ink[1u64].to_f32())
         out_f32[o + 9u64] = finite_or_zero(ink[2u64].to_f32())
         out_f32[o + 10u64] = finite_or_zero(ink[3u64].to_f32())
-        let uo = i * STROKE_STRIDE_U32
+        let uo = written * STROKE_STRIDE_U32
         out_u32[uo + 0u64] = meta[3u64]
         out_u32[uo + 1u64] = meta[0u64]
         out_u32[uo + 2u64] = meta[2u64]
+        written += 1u64
     }
-    n.to_u32()
+    written.to_u32()
+}
+
+test "trim_stroke_window slices Drift.Slide line, quad, and arc strokes accurately" {
+    let (ok_full, cf, ef) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], 0.0, 1.0)
+    assert ok_full && cf[0u64] == 0.0 && ef[0u64] == 100.0
+
+    let (ok_mid, cm, em) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], 0.25, 0.65)
+    assert ok_mid
+    assert (cm[0u64] - 25.0).abs() < 0.01 && (em[0u64] - 65.0).abs() < 0.01
+    assert (cm[2u64] - 45.0).abs() < 0.01 && em[2u64] == 4.0
+
+    let (ok_empty, _, _) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], 0.0, 0.0)
+    assert !ok_empty
+
+    // NaN / out-of-range windows clamp safely and inverted windows collapse.
+    let nan = 0.0 / 0.0
+    let (ok_nan, cn, en) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], nan, nan)
+    assert ok_nan && cn[0u64] == 0.0 && en[0u64] == 100.0
+    let (ok_oob, co, eo) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], -0.5, 1.5)
+    assert ok_oob && co[0u64] == 0.0 && eo[0u64] == 100.0
+    let (ok_inv, _, _) = trim_stroke_window(ui.engine.STROKE_LINE, [0.0, 4.0, 50.0, 4.0], [100.0, 4.0, 4.0, 100.0], 0.8, 0.2)
+    assert !ok_inv
+
+    // Positive and negative-sweep / wrapped arcs.
+    let (ok_arc, ca, ea) = trim_stroke_window(ui.engine.STROKE_ARC, [50.0, 50.0, 0.0, 4.0], [20.0, 0.0, 3.0, 0.0], 0.25, 0.75)
+    assert ok_arc && (ca[2u64] - 1.0).abs() < 0.01 && (ca[3u64] - 3.0).abs() < 0.01 && ea[0u64] == 20.0
+    let (ok_neg, cneg, _) = trim_stroke_window(ui.engine.STROKE_ARC, [50.0, 50.0, 3.0, -1.0], [20.0, 0.0, 3.0, 0.0], 0.25, 0.75)
+    assert ok_neg && (cneg[2u64] - 2.0).abs() < 0.01 && (cneg[3u64] - 0.0).abs() < 0.01
+
+    // Symmetric quadratic Bezier [0, 0.5] ends at midpoint (50, 50).
+    let (ok_q, cq, eq) = trim_stroke_window(ui.engine.STROKE_BEZIER, [0.0, 0.0, 50.0, 100.0], [100.0, 0.0, 2.0, 0.0], 0.0, 0.5)
+    assert ok_q && (cq[0u64] - 0.0).abs() < 0.01 && (eq[0u64] - 50.0).abs() < 0.01 && (eq[1u64] - 50.0).abs() < 0.01
+
+    // Asymmetric quadratic Bezier p0=(0,0), p1=(0,0), p2=(100,0): arc-length [0.25, 0.75] must
+    // yield (25, 0)..(75, 0), NOT raw parametric (6.25, 0)..(56.25, 0).
+    let (ok_asym, casym, easym) = trim_stroke_window(ui.engine.STROKE_BEZIER, [0.0, 0.0, 0.0, 0.0], [100.0, 0.0, 2.0, 0.0], 0.25, 0.75)
+    assert ok_asym
+    assert (casym[0u64] - 25.0).abs() < 0.05 && casym[1u64].abs() < 0.01
+    assert (easym[0u64] - 75.0).abs() < 0.05 && easym[1u64].abs() < 0.01
+}
+
+test "read_strokes skips collapsed strokes while emitting visible ones" {
+    let host = BridgeHost.open<u32>(120.0, 40.0, 1.0, false)
+    let collapsed = ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([0.0, 4.0, 50.0, 4.0])
+        end_w: std.simd.f32x4.from_array([100.0, 4.0, 2.0, 100.0])
+        ink: std.simd.f16x4.from_array([1.0f32.to_f16(), 0.0f32.to_f16(), 0.0f32.to_f16(), 1.0f32.to_f16()])
+        arc: std.simd.f16x4.from_array([0.5f32.to_f16(), 0.5f32.to_f16(), 0.0f32.to_f16(), 0.0f32.to_f16()])
+        meta: std.simd.u32x4.from_array([0xffffffffu32, 0u32, 0u32, ui.engine.STROKE_LINE])
+    }
+    let visible = ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([0.0, 8.0, 50.0, 8.0])
+        end_w: std.simd.f32x4.from_array([100.0, 8.0, 2.0, 100.0])
+        ink: std.simd.f16x4.from_array([0.0f32.to_f16(), 1.0f32.to_f16(), 0.0f32.to_f16(), 1.0f32.to_f16()])
+        arc: std.simd.f16x4.from_array([0.2f32.to_f16(), 0.8f32.to_f16(), 0.0f32.to_f16(), 0.0f32.to_f16()])
+        meta: std.simd.u32x4.from_array([0xffffffffu32, 0u32, 0u32, ui.engine.STROKE_LINE])
+    }
+    host.surface.shell.core.fb.strokes.push(collapsed)
+    host.surface.shell.core.fb.strokes.push(visible)
+    let out_f32 = [0.0f32; 44]
+    let out_u32 = [0u32; 12]
+    let count = host.read_strokes(mut out_f32, mut out_u32)
+    assert count == 1u32
+    assert (out_f32[0u64] - 20.0).abs() < 0.1
+    assert (out_f32[4u64] - 80.0).abs() < 0.1
 }
 
 pub fn BridgeHost.read_clips<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32]) -> u32 {
