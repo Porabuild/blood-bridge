@@ -18,6 +18,7 @@ pub mod abi;
 pub mod codec;
 pub mod dylib;
 pub mod session;
+pub mod tree;
 
 pub use abi::{
     A11yNode, BRIDGE_ABI_VERSION, BloodInput, BridgeEvent, BridgeHeader, ClipRect, CursorKind,
@@ -28,3 +29,8 @@ pub use abi::{
 pub use codec::{BinReader, BinWriter};
 pub use dylib::{BridgeError, DynamicBridgeLibrary, DynamicTransport};
 pub use session::{BridgeSession, BridgeTransport, MockTransport};
+pub use tree::{
+    BWT1_MAGIC, BWT1_VERSION, ContainerProps, DecodedTree, DecodedTreeNode, KIND_NATIVE_SLOT,
+    KIND_ROW, KIND_SCROLL, KIND_STACK, MAX_TREE_NODES, NativeSlotProps, NodeId, OP_COMMIT_TREE,
+    ROOT_PARENT, ScrollProps, WidgetTree, decode_tree_envelope,
+};

@@ -382,17 +382,37 @@ impl BridgeSession {
         Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
     }
 
-    /// Invoke a typed Mode A / Mode B binary RPC on Blood and return the binary reply bytes.
+    /// Invoke a typed Mode A / Mode B binary RPC on Blood using the default 64 KiB reply buffer.
     pub fn rpc(&mut self, op: u32, request: &[u8]) -> Result<Vec<u8>, BridgeError> {
-        let mut reply = vec![0u8; 65_536];
+        self.rpc_with_capacity(op, request, 65_536)
+    }
+
+    /// Invoke a typed Mode A / Mode B binary RPC with an explicit reply buffer capacity.
+    ///
+    /// Returns [`BridgeError::ReplyTooLarge`] if Blood reports a required byte length exceeding
+    /// `reply_capacity` instead of silently truncating the reply.
+    pub fn rpc_with_capacity(
+        &mut self,
+        op: u32,
+        request: &[u8],
+        reply_capacity: usize,
+    ) -> Result<Vec<u8>, BridgeError> {
+        let mut reply = vec![0u8; reply_capacity];
         let mut raw_hdr = [0u32; HEADER_WORDS];
         let n = self
             .transport
             .dispatch_rpc(self.handle, op, request, &mut reply, &mut raw_hdr)?;
-        reply.truncate(n);
         if raw_hdr[0] == BRIDGE_ABI_VERSION {
             self.ingest_header(&raw_hdr);
         }
+        if n > reply.len() {
+            return Err(BridgeError::ReplyTooLarge {
+                op,
+                needed: n,
+                capacity: reply.len(),
+            });
+        }
+        reply.truncate(n);
         Ok(reply)
     }
 

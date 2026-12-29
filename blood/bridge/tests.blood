@@ -132,3 +132,55 @@ test "BridgeHost steps generic Blood app, exports POD planes, NativeSlots, curso
     assert sf[2u64] > 100.0 && sf[3u64] > 30.0
     host.close_pod()
 }
+
+test "BWT1 binary widget tree envelope decodes containers, native slots, Unicode, and rejects truncation" {
+    let w = BinWriter.new()
+    w.write_u32(BWT1_MAGIC)
+    w.write_u16(BWT1_VERSION)
+    w.write_u16(3u16)
+    w.write_u32(2u32)
+
+    // Node 0: root stack
+    let p0 = BinWriter.new()
+    p0.write_f32(12.0)
+    p0.write_f32(16.0)
+    p0.write_f32(8.0)
+    p0.write_f32(480.0)
+    p0.write_f32(0.0)
+    p0.write_u8(1u8)
+    w.write_u32(ROOT_PARENT)
+    w.write_u16(KIND_STACK)
+    w.write_u16(0u16)
+    w.write_u32(0u32)
+    w.write_str("root-stack")
+    w.write_bytes(p0.bytes.view_of())
+
+    // Node 1: child native slot with Unicode key
+    let p1 = BinWriter.new()
+    p1.write_u32(42u32)
+    p1.write_f32(220.0)
+    p1.write_f32(88.0)
+    w.write_u32(0u32)
+    w.write_u16(KIND_NATIVE_SLOT)
+    w.write_u16(0u16)
+    w.write_u32(7u32)
+    w.write_str("slot\tПривіт 🌸")
+    w.write_bytes(p1.bytes.view_of())
+
+    let raw = w.bytes.view_of()
+    let .Some(tree) = decode_tree_envelope(raw) else { assert false; return }
+    assert tree.flags == 3u16
+    assert tree.nodes.len() == 2u64
+    assert tree.node_key(0u64) == "root-stack"
+    assert tree.node_key(1u64) == "slot\tПривіт 🌸"
+
+    let .Some(cp) = decode_container_props(tree.payload_of(0u64)) else { assert false; return }
+    assert cp.gap == 12.0 && cp.pad_x == 16.0 && cp.align == 1u8
+
+    let .Some(sp) = decode_native_slot_props(tree.payload_of(1u64)) else { assert false; return }
+    assert sp.slot_id == 42u32 && sp.width == 220.0 && sp.height == 88.0
+
+    // Truncated envelope returns .None safely.
+    assert decode_tree_envelope(raw[0u64..10u64]) is .None
+    assert decode_tree_envelope(raw[0u64..raw.len() - 1u64]) is .None
+}

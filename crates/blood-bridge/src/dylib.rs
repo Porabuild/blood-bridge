@@ -22,12 +22,31 @@ use crate::session::BridgeTransport;
 /// Errors returned while loading or invoking a Blood bridge module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeError {
-    LoadFailed { path: PathBuf, reason: String },
-    MissingSymbol { symbol: &'static str },
-    AbiMismatch { expected: u32, found: u32 },
+    LoadFailed {
+        path: PathBuf,
+        reason: String,
+    },
+    MissingSymbol {
+        symbol: &'static str,
+    },
+    AbiMismatch {
+        expected: u32,
+        found: u32,
+    },
     CreateFailed,
-    BloodTrap { code: u32, message: String },
+    BloodTrap {
+        code: u32,
+        message: String,
+    },
     CallFailed(&'static str),
+    MalformedReply {
+        op: u32,
+    },
+    ReplyTooLarge {
+        op: u32,
+        needed: usize,
+        capacity: usize,
+    },
 }
 
 impl fmt::Display for BridgeError {
@@ -57,6 +76,22 @@ impl fmt::Display for BridgeError {
                 write!(f, "Blood runtime trapped (code {code}): {message}")
             }
             Self::CallFailed(op) => write!(f, "blood-bridge FFI call `{op}` returned failure"),
+            Self::MalformedReply { op } => {
+                write!(
+                    f,
+                    "blood-bridge RPC op {op} returned malformed binary reply"
+                )
+            }
+            Self::ReplyTooLarge {
+                op,
+                needed,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "blood-bridge RPC op {op} reply requires {needed} bytes (buffer capacity {capacity})"
+                )
+            }
         }
     }
 }
