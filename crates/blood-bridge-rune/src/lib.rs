@@ -28,8 +28,8 @@ use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
 use blood_bridge::{ClipRect, Quad, TextRun, keys, linear_premul_to_rune_srgb_blend};
 use rune::{
     Align, ClipboardContent, Color, Cursor, Drag, El, Family, Key, KeyEvent, LineCap,
-    LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, TextEdit,
-    TextStyle, Tx, WakeKey, WheelEvent, canvas, el, text, text_input,
+    LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, Spring,
+    TextEdit, TextStyle, Transition, Tx, WakeKey, WheelEvent, canvas, el, text, text_input,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -594,6 +594,16 @@ fn clipped_quad_rect(frame: &Frame, q: &Quad) -> Option<[f32; 4]> {
     Some([qx, qy, qw, qh])
 }
 
+/// Disable Rune's implicit layout, color, opacity, and presence animations on Blood-owned
+/// surfaces so positional POD index shifts never fly, spring, or fade across rerenders
+/// while Blood's own internal springs animate smoothly at 60fps.
+fn disable_rune_motion(node: El) -> El {
+    node.instant_changes()
+        .instant_entrances()
+        .motion(Spring::NONE)
+        .transition(Transition::none())
+}
+
 fn surface_layout_size(frame: &Frame, use_intrinsic_measure: bool) -> (f32, f32) {
     if use_intrinsic_measure {
         // Purely overlay or closed widgets report (0, 0) base bounds and reserve 0 inline space.
@@ -627,64 +637,85 @@ where
     if !(frame.has_overlay() || frame.slots.iter().any(NativeSlotRect::is_overlay)) {
         return root;
     }
-    let mut overlay = el()
-        .key(format!("{key}-overlay-layer"))
-        .size(frame.width.max(1.0), frame.height.max(1.0));
-    if overlay_target.is_some() {
-        // Anchor portal directly at `root`'s resolved window origin `(ox, oy)` regardless
-        // of nesting/scroll offset so Blood local coordinates stay 1:1 with `root`.
-        overlay = overlay
-            .anchored(key.to_owned(), Side::Bottom, Align::Start, -layout_h)
-            .anchored_flip(false)
-            .anchored_flip_align(false)
-            .anchored_shift(false);
-    } else {
-        overlay = overlay.absolute(0.0, 0.0);
-    }
+    let anchor_layer = |layer: El| -> El {
+        if overlay_target.is_some() {
+            // Anchor portal directly at `root`'s resolved window origin `(ox, oy)` regardless
+            // of nesting/scroll offset so Blood local coordinates stay 1:1 with `root`.
+            layer
+                .anchored(key.to_owned(), Side::Bottom, Align::Start, -layout_h)
+                .anchored_flip(false)
+                .anchored_flip_align(false)
+                .anchored_shift(false)
+        } else {
+            layer.absolute(0.0, 0.0)
+        }
+    };
+    let mount_layer = |mut r: El, layer: El| -> El {
+        if let Some(target) = overlay_target.clone() {
+            r = r.portal(target, layer);
+        } else {
+            r = r.child(layer);
+        }
+        r
+    };
 
     if paint_visuals {
+        // Wrap Blood-owned overlay POD visuals in their own `disable_rune_motion` portal/layer
+        // so new overlays mount immediately at opacity 1.0 with zero entrance fade, without
+        // suppressing Rune transitions/entrances inside host-mounted overlay `NativeSlot`s.
+        let mut pod_overlay = disable_rune_motion(
+            el().key(format!("{key}-overlay-layer"))
+                .size(frame.width.max(1.0), frame.height.max(1.0))
+                .a11y_hidden(),
+        );
         for band in collect_draw_bands(frame, true) {
             for (idx, q) in frame.quads.iter().enumerate() {
                 if q.is_overlay()
                     && q.draw_band() == band
                     && let Some(node) = paint_quad(key, idx, frame, q)
                 {
-                    overlay = overlay.child(node);
+                    pod_overlay = pod_overlay.child(node);
                 }
             }
             for vec_layer in
                 build_vector_layers(frame, &format!("{key}-vec-overlay-b{band}"), true, band)
             {
-                overlay = overlay.child(vec_layer);
+                pod_overlay = pod_overlay.child(vec_layer);
             }
             for (idx, r) in frame.runs.iter().enumerate() {
                 if r.is_overlay()
                     && r.draw_band() == band
                     && let Some(node) = paint_text_run(key, idx, r, &frame.text)
                 {
-                    overlay = overlay.child(node);
+                    pod_overlay = pod_overlay.child(node);
                 }
             }
         }
+        root = mount_layer(root, anchor_layer(pod_overlay));
     }
+
+    let mut has_slot_or_hit = false;
+    let mut slot_overlay = el()
+        .key(format!("{key}-overlay-slots"))
+        .size(frame.width.max(1.0), frame.height.max(1.0));
     for (idx, q) in frame.quads.iter().enumerate() {
         if q.is_overlay()
             && let Some(hit_el) = overlay_hit(idx, q)
         {
-            overlay = overlay.child(hit_el);
+            has_slot_or_hit = true;
+            slot_overlay = slot_overlay.child(hit_el);
         }
     }
     for slot in frame.slots.iter().filter(|s| s.is_overlay()) {
         if let Some(child) = slot_builder(slot)
             && let Some(mounted) = mount_native_slot(key, slot, child)
         {
-            overlay = overlay.child(mounted);
+            has_slot_or_hit = true;
+            slot_overlay = slot_overlay.child(mounted);
         }
     }
-    if let Some(target) = overlay_target {
-        root = root.portal(target, overlay);
-    } else {
-        root = root.child(overlay);
+    if has_slot_or_hit {
+        root = mount_layer(root, anchor_layer(slot_overlay));
     }
     root
 }
@@ -742,12 +773,13 @@ where
         root = root.clip_rounded(0.0);
     }
     if layout_w > 0.0 && layout_h > 0.0 {
-        let mut gpu_wrap = el()
-            .key(format!("{key}-gpu-pixels-wrap"))
-            .size(layout_w, layout_h)
-            .absolute(0.0, 0.0)
-            .clip_rounded(0.0)
-            .a11y_hidden();
+        let mut gpu_wrap = disable_rune_motion(
+            el().key(format!("{key}-gpu-pixels-wrap"))
+                .size(layout_w, layout_h)
+                .absolute(0.0, 0.0)
+                .clip_rounded(0.0)
+                .a11y_hidden(),
+        );
         gpu_wrap = gpu_wrap.child(
             el().key(format!("{key}-gpu-pixels"))
                 .size(frame.width.max(1.0), frame.height.max(1.0))
@@ -830,29 +862,37 @@ where
         root = root.clip_rounded(0.0);
     }
 
-    // Base pass: paint quads, clipped vector tris/strokes, and text runs in Blood draw-band order, then base NativeSlots.
+    // Base pass: wrap only Blood-owned POD visuals in `disable_rune_motion` so host-mounted
+    // `NativeSlot` children keep their own Rune transitions/entrance fades.
+    let mut pod_base = disable_rune_motion(
+        el().key(format!("{key}-pod-base"))
+            .size(frame.width.max(1.0), frame.height.max(1.0))
+            .absolute(0.0, 0.0)
+            .a11y_hidden(),
+    );
     for band in collect_draw_bands(frame, false) {
         for (idx, q) in frame.quads.iter().enumerate() {
             if !q.is_overlay()
                 && q.draw_band() == band
                 && let Some(node) = paint_quad(key, idx, frame, q)
             {
-                root = root.child(node);
+                pod_base = pod_base.child(node);
             }
         }
         for vec_layer in build_vector_layers(frame, &format!("{key}-vec-base-b{band}"), false, band)
         {
-            root = root.child(vec_layer);
+            pod_base = pod_base.child(vec_layer);
         }
         for (idx, r) in frame.runs.iter().enumerate() {
             if !r.is_overlay()
                 && r.draw_band() == band
                 && let Some(node) = paint_text_run(key, idx, r, &frame.text)
             {
-                root = root.child(node);
+                pod_base = pod_base.child(node);
             }
         }
     }
+    root = root.child(pod_base);
     for slot in frame.slots.iter().filter(|s| !s.is_overlay()) {
         if let Some(child) = slot_builder(slot)
             && let Some(mounted) = mount_native_slot(key, slot, child)
@@ -1118,6 +1158,189 @@ fn mount_native_slot(key: &str, slot: &NativeSlotRect, child: El) -> Option<El> 
     )
 }
 
+fn clamped_radii(rect: [f32; 4], radii: [f32; 4]) -> [f32; 4] {
+    let max_r = rect[2].min(rect[3]).max(0.0) * 0.5;
+    radii.map(|r| {
+        if r.is_finite() && r > 0.0 {
+            r.min(max_r)
+        } else {
+            0.0
+        }
+    })
+}
+
+fn sample_rounded_rect_perimeter(
+    rect: [f32; 4],
+    radii: [f32; 4],
+    corner_steps: usize,
+) -> Vec<[f32; 2]> {
+    let [x, y, w, h] = rect;
+    let [tl, tr, br, bl] = clamped_radii(rect, radii);
+    let mut pts = Vec::with_capacity(4 * (corner_steps + 1));
+    let push_corner = |pts: &mut Vec<[f32; 2]>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
+        if r <= 0.01 {
+            pts.push([cx, cy]);
+            return;
+        }
+        let steps = corner_steps.max(4);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let (s, c) = (a0 + (a1 - a0) * t).sin_cos();
+            pts.push([cx + r * c, cy + r * s]);
+        }
+    };
+    push_corner(&mut pts, x + w - tr, y + tr, tr, -FRAC_PI_2, 0.0);
+    push_corner(&mut pts, x + w - br, y + h - br, br, 0.0, FRAC_PI_2);
+    push_corner(&mut pts, x + bl, y + h - bl, bl, FRAC_PI_2, PI);
+    push_corner(&mut pts, x + tl, y + tl, tl, PI, PI + FRAC_PI_2);
+    pts
+}
+
+/// Build a subpixel-exact rounded border ring matching Blood's inset border SDF without
+/// Rune's `pixel_snap::line_width` truncating fractional widths (e.g. `1.5pt` focus ring -> `1.0px`).
+fn build_rounded_ring_shape(rect: [f32; 4], radii: [f32; 4], border_w: f32, color: Color) -> Shape {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 || border_w <= 0.0 {
+        return Shape::new();
+    }
+    let outer_r = clamped_radii(rect, radii);
+    let corner_steps = 12;
+    let outer = sample_rounded_rect_perimeter(rect, outer_r, corner_steps);
+    let inner_w = w - 2.0 * border_w;
+    let inner_h = h - 2.0 * border_w;
+    let mut tri_pts = Vec::new();
+    let mut tri_colors = Vec::new();
+    if inner_w <= 0.01 || inner_h <= 0.01 {
+        let center = [x + w * 0.5, y + h * 0.5];
+        let n = outer.len();
+        tri_pts.reserve(n * 3);
+        tri_colors.reserve(n);
+        for i in 0..n {
+            tri_pts.push(center);
+            tri_pts.push(outer[i]);
+            tri_pts.push(outer[(i + 1) % n]);
+            tri_colors.push(color);
+        }
+        return Shape::new().triangles(tri_pts, tri_colors);
+    }
+    let inner_rect = [x + border_w, y + border_w, inner_w, inner_h];
+    let inner_r = clamped_radii(inner_rect, outer_r.map(|r| (r - border_w).max(0.0)));
+    // Both perimeters share the exact same vertex count when we match per-corner step choice
+    // against `outer_r`, keeping quad strips aligned cleanly even when `inner_r` hits 0.
+    let mut inner_aligned = Vec::with_capacity(outer.len());
+    let push_aligned_corner =
+        |pts: &mut Vec<[f32; 2]>, cx: f32, cy: f32, ro: f32, ri: f32, a0: f32, a1: f32| {
+            if ro <= 0.01 {
+                pts.push([cx, cy]);
+                return;
+            }
+            let steps = corner_steps.max(4);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let (s, c) = (a0 + (a1 - a0) * t).sin_cos();
+                pts.push([cx + ri * c, cy + ri * s]);
+            }
+        };
+    push_aligned_corner(
+        &mut inner_aligned,
+        inner_rect[0] + inner_rect[2] - inner_r[1],
+        inner_rect[1] + inner_r[1],
+        outer_r[1],
+        inner_r[1],
+        -FRAC_PI_2,
+        0.0,
+    );
+    push_aligned_corner(
+        &mut inner_aligned,
+        inner_rect[0] + inner_rect[2] - inner_r[2],
+        inner_rect[1] + inner_rect[3] - inner_r[2],
+        outer_r[2],
+        inner_r[2],
+        0.0,
+        FRAC_PI_2,
+    );
+    push_aligned_corner(
+        &mut inner_aligned,
+        inner_rect[0] + inner_r[3],
+        inner_rect[1] + inner_rect[3] - inner_r[3],
+        outer_r[3],
+        inner_r[3],
+        FRAC_PI_2,
+        PI,
+    );
+    push_aligned_corner(
+        &mut inner_aligned,
+        inner_rect[0] + inner_r[0],
+        inner_rect[1] + inner_r[0],
+        outer_r[0],
+        inner_r[0],
+        PI,
+        PI + FRAC_PI_2,
+    );
+    let mut dedup_outer: Vec<[f32; 2]> = Vec::with_capacity(outer.len());
+    let mut dedup_inner: Vec<[f32; 2]> = Vec::with_capacity(inner_aligned.len());
+    for (o, i) in outer.into_iter().zip(inner_aligned) {
+        if let (Some(&prev_o), Some(&prev_i)) = (dedup_outer.last(), dedup_inner.last())
+            && (o[0] - prev_o[0]).abs() < 1e-4
+            && (o[1] - prev_o[1]).abs() < 1e-4
+            && (i[0] - prev_i[0]).abs() < 1e-4
+            && (i[1] - prev_i[1]).abs() < 1e-4
+        {
+            continue;
+        }
+        dedup_outer.push(o);
+        dedup_inner.push(i);
+    }
+    if dedup_outer.len() >= 2
+        && let (Some(&first_o), Some(&last_o), Some(&first_i), Some(&last_i)) = (
+            dedup_outer.first(),
+            dedup_outer.last(),
+            dedup_inner.first(),
+            dedup_inner.last(),
+        )
+        && (first_o[0] - last_o[0]).abs() < 1e-4
+        && (first_o[1] - last_o[1]).abs() < 1e-4
+        && (first_i[0] - last_i[0]).abs() < 1e-4
+        && (first_i[1] - last_i[1]).abs() < 1e-4
+    {
+        dedup_outer.pop();
+        dedup_inner.pop();
+    }
+    let n = dedup_outer.len();
+    tri_pts.reserve(n * 6);
+    tri_colors.reserve(n * 2);
+    let mut push_tri = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+        let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area2.abs() <= 1e-5 {
+            return;
+        }
+        tri_pts.push(a);
+        tri_pts.push(b);
+        tri_pts.push(c);
+        tri_colors.push(color);
+    };
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let o0 = dedup_outer[i];
+        let o1 = dedup_outer[j];
+        let i0 = dedup_inner[i];
+        let i1 = dedup_inner[j];
+        // Adjacent capsule corner arcs share exact seam vertices at 0/90/180/270 deg; skipping
+        // coincident edges and zero-area triangles prevents Rune's AA edge shader from drawing
+        // 1px dark horizontal ticks at 9/3 o'clock.
+        if (o0[0] - o1[0]).abs() < 1e-4
+            && (o0[1] - o1[1]).abs() < 1e-4
+            && (i0[0] - i1[0]).abs() < 1e-4
+            && (i0[1] - i1[1]).abs() < 1e-4
+        {
+            continue;
+        }
+        push_tri(o0, o1, i1);
+        push_tri(o0, i1, i0);
+    }
+    Shape::new().triangles(tri_pts, tri_colors)
+}
+
 fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El> {
     let [x, y, w, h] = q.rect;
     if w <= 0.0 || h <= 0.0 {
@@ -1130,6 +1353,7 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     } else {
         (x, y)
     };
+    let eff_radii = clamped_radii(q.rect, q.radii);
     if let Some((start, end, vertical)) = q.gradient_stops_rune_blended(dark) {
         if start[3] <= 0.001 && end[3] <= 0.001 {
             return None;
@@ -1144,8 +1368,8 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
                 [(0.0, linear_color(start)), (1.0, linear_color(end))],
             )
             .a11y_hidden();
-        if q.radii.iter().any(|&r| r > 0.0) {
-            node = node.corners(q.radii);
+        if eff_radii.iter().any(|&r| r > 0.0) {
+            node = node.corners(eff_radii);
         }
         return Some(if let Some(c) = clip {
             wrap_clipped(format!("{prefix}-quad-clip-{index}"), c, node)
@@ -1161,6 +1385,110 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     let has_shadow = sh_alpha > 0.001;
     if !has_fill && !has_border && !has_shadow {
         return None;
+    }
+    // Rune's `pixel_snap::line_width` floors fractional border widths (turning Blood's 1.5pt
+    // focus ring or badge border into 1.0px) and snaps `.5pt` origins. Paint any fractional
+    // border as exact subpixel vector geometry, layered over the borderless base fill/shadow
+    // quad when present (e.g. a filled pill badge).
+    if has_border && q.border_w.fract().abs() > 0.01 {
+        let shape = build_rounded_ring_shape(
+            [local_x, local_y, w, h],
+            eff_radii,
+            q.border_w,
+            linear_color(border),
+        );
+        let (cw, ch) = clip.map_or((frame.width.max(1.0), frame.height.max(1.0)), |c| {
+            (c.rect[2].max(1.0), c.rect[3].max(1.0))
+        });
+        if !has_fill && !has_shadow {
+            if shape.is_empty() {
+                return None;
+            }
+            let node = canvas(shape)
+                .key(format!("{prefix}-quad-{index}"))
+                .size(cw, ch)
+                .absolute(0.0, 0.0)
+                .a11y_hidden();
+            return Some(if let Some(c) = clip {
+                wrap_clipped(format!("{prefix}-quad-clip-{index}"), c, node)
+            } else {
+                node
+            });
+        }
+        let mut base = el()
+            .key(format!("{prefix}-quad-base-{index}"))
+            .size(w, h)
+            .absolute(local_x, local_y)
+            .a11y_hidden();
+        if has_fill {
+            base = base.fill(linear_color(fill));
+        }
+        if has_shadow {
+            base = base.shadow(
+                q.shadow[1],
+                q.shadow[0],
+                Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: sh_alpha,
+                },
+            );
+        }
+        if eff_radii.iter().any(|&r| r > 0.0) {
+            base = base.corners(eff_radii);
+        }
+        let mut group = el()
+            .key(format!("{prefix}-quad-{index}"))
+            .size(cw, ch)
+            .absolute(0.0, 0.0)
+            .a11y_hidden()
+            .child(base);
+        if !shape.is_empty() {
+            group = group.child(
+                canvas(shape)
+                    .key(format!("{prefix}-quad-ring-{index}"))
+                    .size(cw, ch)
+                    .absolute(0.0, 0.0)
+                    .a11y_hidden(),
+            );
+        }
+        return Some(if let Some(c) = clip {
+            wrap_clipped(format!("{prefix}-quad-clip-{index}"), c, group)
+        } else {
+            group
+        });
+    }
+    // Rune's `pixel_snap::snap_with` caps out-of-flow thin bars (`0.5 <= dim <= 1.5`) to `1px`
+    // (`pixel_snap.rs:142-145`), turning Blood's `1.5pt` text caret or horizontal rule into `1px`.
+    // Paint narrow fractional-width or fractional-height solid quads as exact vector polygons.
+    let thin_frac_w = (0.5..=2.5).contains(&w) && w.fract().abs() > 0.01;
+    let thin_frac_h = (0.5..=2.5).contains(&h) && h.fract().abs() > 0.01;
+    if has_fill && !has_border && !has_shadow && (thin_frac_w || thin_frac_h) {
+        let pts = if eff_radii.iter().any(|&r| r > 0.01) {
+            sample_rounded_rect_perimeter([local_x, local_y, w, h], eff_radii, 6)
+        } else {
+            vec![
+                [local_x, local_y],
+                [local_x + w, local_y],
+                [local_x + w, local_y + h],
+                [local_x, local_y + h],
+            ]
+        };
+        let shape = Shape::new().fill(pts, linear_color(fill));
+        let (cw, ch) = clip.map_or((frame.width.max(1.0), frame.height.max(1.0)), |c| {
+            (c.rect[2].max(1.0), c.rect[3].max(1.0))
+        });
+        let node = canvas(shape)
+            .key(format!("{prefix}-quad-{index}"))
+            .size(cw, ch)
+            .absolute(0.0, 0.0)
+            .a11y_hidden();
+        return Some(if let Some(c) = clip {
+            wrap_clipped(format!("{prefix}-quad-clip-{index}"), c, node)
+        } else {
+            node
+        });
     }
     let mut node = el()
         .key(format!("{prefix}-quad-{index}"))
@@ -1185,8 +1513,8 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
             },
         );
     }
-    if q.radii.iter().any(|&r| r > 0.0) {
-        node = node.corners(q.radii);
+    if eff_radii.iter().any(|&r| r > 0.0) {
+        node = node.corners(eff_radii);
     }
     if let Some(c) = clip {
         Some(wrap_clipped(format!("{prefix}-quad-clip-{index}"), c, node))
@@ -1195,13 +1523,56 @@ fn paint_quad(prefix: &str, index: usize, frame: &Frame, q: &Quad) -> Option<El>
     }
 }
 
+fn adaptive_arc_steps(radius: f32, sweep: f32) -> usize {
+    let abs_sweep = sweep.abs();
+    let angle_steps = (abs_sweep / (PI / 32.0)).ceil() as usize;
+    let arc_len_steps = (radius.max(0.0) * abs_sweep / 2.0).ceil() as usize;
+    angle_steps.max(arc_len_steps).clamp(12, 128)
+}
+
+fn tessellate_stroke_polyline(st: &blood_bridge::Stroke) -> (Vec<[f32; 2]>, bool) {
+    match st.kind {
+        STROKE_QUAD => {
+            let p0 = [st.ctrl[0], st.ctrl[1]];
+            let c = [st.ctrl[2], st.ctrl[3]];
+            let p1 = [st.end_w[0], st.end_w[1]];
+            let mut v = Vec::with_capacity(25);
+            for i in 0..=24 {
+                let t = i as f32 / 24.0;
+                let mt = 1.0 - t;
+                v.push([
+                    mt * mt * p0[0] + 2.0 * mt * t * c[0] + t * t * p1[0],
+                    mt * mt * p0[1] + 2.0 * mt * t * c[1] + t * t * p1[1],
+                ]);
+            }
+            (v, false)
+        }
+        STROKE_ARC => {
+            let r = st.end_w[0].max(0.0);
+            let sweep = st.ctrl[3] - st.ctrl[2];
+            let is_full_circle = sweep.abs() >= 2.0 * PI - 1e-3;
+            let steps = adaptive_arc_steps(r, sweep);
+            let mut v = st.sample_arc(steps);
+            if is_full_circle && v.len() >= 2 {
+                v.pop();
+            }
+            (v, is_full_circle)
+        }
+        _ => (
+            vec![[st.ctrl[0], st.ctrl[1]], [st.end_w[0], st.end_w[1]]],
+            false,
+        ),
+    }
+}
+
 /// Group vector tris/strokes for a single draw band by optional `clip_ix` so every
 /// clipped group honors `frame.clips` and exact Blood draw-band z-order.
 fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec<El> {
+    type StrokeItem = (Vec<[f32; 2]>, bool, f32, LineCap, Color);
     struct Bucket {
         tri_pts: Vec<[f32; 2]>,
         tri_colors: Vec<Color>,
-        strokes: Vec<(Vec<[f32; 2]>, f32, LineCap, Color)>,
+        strokes: Vec<StrokeItem>,
     }
 
     let dark = frame.header.is_dark();
@@ -1277,7 +1648,7 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec
             let r_in = (r - half_w).max(0.0);
             let r_out = r + half_w;
             if r_out > 0.0 && (a1 - a0).abs() > 1e-5 {
-                let steps = (((a1 - a0).abs() / (PI / 24.0)).ceil() as usize).clamp(8, 64);
+                let steps = adaptive_arc_steps(r_out, a1 - a0);
                 let bucket = buckets.entry(clip_key).or_insert_with(|| Bucket {
                     tri_pts: Vec::new(),
                     tri_colors: Vec::new(),
@@ -1315,25 +1686,7 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec
             continue;
         }
 
-        let mut pts = match st.kind {
-            STROKE_QUAD => {
-                let p0 = [st.ctrl[0], st.ctrl[1]];
-                let c = [st.ctrl[2], st.ctrl[3]];
-                let p1 = [st.end_w[0], st.end_w[1]];
-                let mut v = Vec::with_capacity(13);
-                for i in 0..=12 {
-                    let t = i as f32 / 12.0;
-                    let mt = 1.0 - t;
-                    v.push([
-                        mt * mt * p0[0] + 2.0 * mt * t * c[0] + t * t * p1[0],
-                        mt * mt * p0[1] + 2.0 * mt * t * c[1] + t * t * p1[1],
-                    ]);
-                }
-                v
-            }
-            STROKE_ARC => st.sample_arc(24),
-            _ => vec![[st.ctrl[0], st.ctrl[1]], [st.end_w[0], st.end_w[1]]],
-        };
+        let (mut pts, closed) = tessellate_stroke_polyline(st);
         for pt in &mut pts {
             pt[0] -= ox;
             pt[1] -= oy;
@@ -1351,7 +1704,7 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec
             });
             bucket
                 .strokes
-                .push((pts, st.width(), cap, linear_color(col)));
+                .push((pts, closed, st.width(), cap, linear_color(col)));
         }
     }
 
@@ -1361,8 +1714,8 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec
         if !bucket.tri_colors.is_empty() {
             shape = shape.triangles(bucket.tri_pts, bucket.tri_colors);
         }
-        for (pts, w, cap, col) in bucket.strokes {
-            shape = shape.stroke_with(pts, false, w, cap, col);
+        for (pts, closed, w, cap, col) in bucket.strokes {
+            shape = shape.stroke_with(pts, closed, w, cap, col);
         }
         if shape.is_empty() {
             continue;
@@ -2129,6 +2482,488 @@ mod tests {
         assert!(
             (got_x - 70.0).abs() <= 1.0 && (got_y - 100.0).abs() <= 1.0,
             "expected Blood-local (70, 100) on frame 1, got ({got_x}, {got_y}), steps={steps:?}"
+        );
+    }
+
+    #[test]
+    fn rune_pod_index_shift_does_not_fly_or_fade_on_animated_commit() {
+        struct AppState {
+            surf: RuneBridgeSurface,
+        }
+        let mock = MockTransport::new();
+        let pill = Quad {
+            rect: [20.0, 20.0, 124.0, 36.0],
+            clip: [0.0; 4],
+            radii: [18.0; 4],
+            border_w: 0.0,
+            fill_premul: [0.6, 0.05, 0.1, 1.0],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            flags: 0,
+            kind: 0,
+        };
+        let shifted_pill = Quad {
+            rect: [220.0, 90.0, 124.0, 36.0],
+            fill_premul: [0.05, 0.25, 0.7, 1.0],
+            ..pill
+        };
+        let focus_ring = Quad {
+            rect: [16.5, 16.5, 131.0, 43.0],
+            clip: [0.0; 4],
+            radii: [21.5; 4],
+            border_w: 1.5,
+            fill_premul: [0.0; 4],
+            border_premul: [0.1, 0.1, 0.1, 0.8],
+            shadow: [0.0; 2],
+            flags: 0,
+            kind: 0,
+        };
+        let overlay_quad = Quad {
+            rect: [180.0, 120.0, 100.0, 44.0],
+            flags: blood_bridge::abi::QUAD_OVERLAY,
+            ..pill
+        };
+        mock.set_quads(vec![pill]);
+        let session = BridgeSession::open(
+            Arc::clone(&mock) as Arc<dyn BridgeTransport>,
+            400.0,
+            300.0,
+            1.0,
+            RenderTier::VectorPod,
+            &[],
+        )
+        .unwrap();
+        let state = AppState {
+            surf: RuneBridgeSurface::new(session, 1)
+                .with_overlay_target(OverlayTarget::new("root-overlay")),
+        };
+        fn view(s: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
+            el().key("root")
+                .w_full()
+                .h_full()
+                .child(s.surf.view_interactive(
+                    "blood-surf",
+                    |st: &mut AppState| &mut st.surf,
+                    |_| None,
+                ))
+                .child(
+                    el().key("root-overlay")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .overlay_target(OverlayTarget::new("root-overlay")),
+                )
+        }
+        let mut rt = rune::Runtime::new(state, view, (400.0, 300.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Trigger a normal (non-`tx.instant()`) animated commit inserting a quad at index 0
+        // and shifting `quad-0` to a totally different location + mounting a portaled overlay.
+        mock.set_quads(vec![focus_ring, shifted_pill, overlay_quad]);
+        rt.update(|s, _tx| {
+            let _ = s.surf.dispatch_input(16_000_000, &BloodInput::Tick, None);
+        });
+        rt.frame(0.016);
+        let rects: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(rune::render::Kind::Rect) && q.fill[3] > 0.5)
+            .map(|q| q.rect)
+            .collect();
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r[0] - 220.0).abs() <= 0.5 && (r[1] - 90.0).abs() <= 0.5),
+            "expected shifted pill immediately at (220, 90) with zero interpolation, got rects={rects:?}"
+        );
+        assert!(
+            !rects
+                .iter()
+                .any(|r| (r[0] - 20.0).abs() <= 1.0 && (r[1] - 20.0).abs() <= 1.0),
+            "expected old quad at (20, 20) to unmount immediately with zero lingering fade, got rects={rects:?}"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r[0] - 180.0).abs() <= 0.5 && (r[1] - 120.0).abs() <= 0.5),
+            "expected portaled overlay immediately at (180, 120), got rects={rects:?}"
+        );
+        assert!(
+            rt.instances
+                .iter()
+                .filter(|q| q.kind() == Some(rune::render::Kind::Rect) && q.fill[3] > 0.5)
+                .all(|q| (q.fill[3] - 1.0).abs() < 0.01),
+            "expected zero entrance/exit opacity fade on Blood POD quads"
+        );
+        // Remove the overlay and restore the pill in another non-instant commit; verify zero ghost quads.
+        mock.set_quads(vec![pill]);
+        rt.update(|s, _tx| {
+            let _ = s.surf.dispatch_input(32_000_000, &BloodInput::Tick, None);
+        });
+        rt.frame(0.032);
+        let after_remove: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(rune::render::Kind::Rect) && q.fill[3] > 0.1)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(
+            after_remove.len(),
+            1,
+            "expected only 1 quad immediately after removal (zero exit ghosts), got {after_remove:?}"
+        );
+        assert!(
+            (after_remove[0][0] - 20.0).abs() <= 0.5 && (after_remove[0][1] - 20.0).abs() <= 0.5
+        );
+    }
+
+    #[test]
+    fn rune_focus_ring_uses_exact_fractional_subpixel_geometry_and_clamped_radii() {
+        assert_eq!(
+            clamped_radii([0.0, 0.0, 100.0, 36.0], [999.0, -5.0, f32::NAN, 12.0]),
+            [18.0, 0.0, 0.0, 12.0]
+        );
+        let color = Color {
+            r: 0.1,
+            g: 0.1,
+            b: 0.1,
+            a: 0.8,
+        };
+        // Capsule focus rings for Button, ToggleButton, and Switch + sharp-inner-corner edge case.
+        let cases = [
+            ([15.5f32, 16.5, 131.0, 43.0], [21.5; 4], 1.5f32), // Button
+            ([28.5, 130.5, 130.0, 35.0], [17.5; 4], 1.5),      // Button at live-QA coords
+            ([172.5, 127.5, 103.0, 42.0], [21.0; 4], 1.5),     // ToggleButton
+            ([206.5, 206.5, 51.0, 31.0], [15.5; 4], 1.5),      // Switch
+            ([10.0, 10.0, 40.0, 40.0], [20.0; 4], 1.5),        // Circle (all 4 seams coincident)
+            ([0.0, 0.0, 20.0, 12.0], [1.0; 4], 1.5),           // inner_r hits 0 while outer_r > 0
+        ];
+        for (rect, radii, bw) in cases {
+            let shape = build_rounded_ring_shape(rect, radii, bw, color);
+            assert!(!shape.is_empty());
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            );
+            let mut tri_count = 0usize;
+            for op in &shape.ops {
+                if let rune::shape::Op::Tris(tris) = op {
+                    let (chunks, rem) = tris.points.as_chunks::<3>();
+                    assert!(rem.is_empty());
+                    for &[a, b, c] in chunks {
+                        let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                        assert!(
+                            area2.abs() > 1e-5,
+                            "degenerate zero-area triangle ({a:?}, {b:?}, {c:?}) for rect={rect:?} radii={radii:?}"
+                        );
+                        for &[px, py] in &[a, b, c] {
+                            min_x = min_x.min(px);
+                            max_x = max_x.max(px);
+                            min_y = min_y.min(py);
+                            max_y = max_y.max(py);
+                        }
+                        tri_count += 1;
+                    }
+                }
+            }
+            assert!(tri_count > 0);
+            assert!((min_x - rect[0]).abs() < 1e-3);
+            assert!((max_x - (rect[0] + rect[2])).abs() < 1e-3);
+            assert!((min_y - rect[1]).abs() < 1e-3);
+            assert!((max_y - (rect[1] + rect[3])).abs() < 1e-3);
+        }
+        // Also check inner cutout symmetry at 9/3/12/6 o'clock on the live-QA Button capsule.
+        let btn = build_rounded_ring_shape([28.5, 130.5, 130.0, 35.0], [17.5; 4], 1.5, color);
+        let mid_y = 148.0f32;
+        let left_xs: Vec<f32> = btn
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                rune::shape::Op::Tris(t) => Some(&t.points),
+                _ => None,
+            })
+            .flatten()
+            .filter(|p| (p[1] - mid_y).abs() < 0.05 && p[0] < 40.0)
+            .map(|p| p[0])
+            .collect();
+        let left_outer = left_xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let left_inner = left_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((left_outer - 28.5).abs() < 1e-3);
+        assert!((left_inner - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rune_wakeup_schedules_now_and_at_and_cancels_on_idle() {
+        struct WakeState {
+            mode: u8,
+            key: WakeKey,
+        }
+        let state = WakeState {
+            mode: 0,
+            key: WakeKey::new(77),
+        };
+        fn view(_s: &WakeState, _cx: &mut rune::Cx<WakeState>) -> El {
+            el().key("root").size(100.0, 100.0)
+        }
+        let mut rt = rune::Runtime::new(state, view, (100.0, 100.0), rune::Env::new(true, 1.0));
+        rt.frame(1.0);
+        assert_eq!(rt.wake_deadline(), None);
+
+        rt.update(|s, tx| {
+            s.mode = 1;
+            apply_wakeup_to_tx(tx, s.key, 1_000_000_000, Wakeup::Now);
+        });
+        rt.schedule_pending_wakes();
+        let now_due = rt
+            .wake_deadline()
+            .expect("Wakeup::Now must arm an immediate wake");
+        assert!(now_due <= 1.01, "expected immediate wake, got {now_due}");
+
+        rt.update(|s, tx| {
+            s.mode = 2;
+            apply_wakeup_to_tx(tx, s.key, 1_000_000_000, Wakeup::At(1_250_000_000));
+        });
+        rt.schedule_pending_wakes();
+        let at_due = rt
+            .wake_deadline()
+            .expect("Wakeup::At must arm a deadline wake");
+        assert!(
+            (at_due - 1.25).abs() < 0.02,
+            "expected wake near 1.25s, got {at_due}"
+        );
+
+        rt.update(|s, tx| {
+            s.mode = 3;
+            apply_wakeup_to_tx(tx, s.key, 1_000_000_000, Wakeup::Idle);
+        });
+        rt.schedule_pending_wakes();
+        assert_eq!(
+            rt.wake_deadline(),
+            None,
+            "Wakeup::Idle must cancel pending wake for 0% idle CPU"
+        );
+    }
+
+    #[test]
+    fn rune_narrow_fractional_caret_quad_preserves_full_width() {
+        let mut frame = Frame {
+            width: 240.0,
+            height: 60.0,
+            ..Frame::default()
+        };
+        let caret = Quad {
+            rect: [42.0, 18.0, 1.5, 18.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            border_w: 0.0,
+            fill_premul: [0.6, 0.05, 0.1, 1.0],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            flags: 0,
+            kind: 0,
+        };
+        let hbar = Quad {
+            rect: [10.0, 48.0, 120.0, 1.5],
+            ..caret
+        };
+        let hairline = Quad {
+            rect: [10.0, 54.0, 120.0, 0.5],
+            ..caret
+        };
+        frame.quads.extend([caret, hbar, hairline]);
+        let mut rt = rune::Runtime::new(
+            frame,
+            |f, _| render_bridge_frame("caret-test", f, Cursor::Default, None, |_| None),
+            (240.0, 60.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        // Vertical caret AND horizontal 1.5pt / 0.5pt rules must all bypass Rune's `cap_thin` rect path.
+        assert!(paint_quad("caret-test", 0, &rt.state, &caret).is_some());
+        assert!(paint_quad("caret-test", 1, &rt.state, &hbar).is_some());
+        assert!(paint_quad("caret-test", 2, &rt.state, &hairline).is_some());
+        let has_capped_rect = rt.instances.iter().any(|q| {
+            q.kind() == Some(rune::render::Kind::Rect) && (q.rect[3] >= 17.0 || q.rect[2] >= 100.0)
+        });
+        assert!(
+            !has_capped_rect,
+            "expected fractional caret and horizontal bars to bypass Rune's cap_thin box rect path"
+        );
+    }
+
+    #[test]
+    fn rune_filled_fractional_border_badge_layers_ring_over_borderless_fill() {
+        let mut frame = Frame {
+            width: 160.0,
+            height: 60.0,
+            ..Frame::default()
+        };
+        let badge = Quad {
+            rect: [16.0, 16.0, 64.0, 22.0],
+            clip: [0.0; 4],
+            radii: [11.0; 4],
+            border_w: 1.5,
+            fill_premul: [0.8, 0.1, 0.2, 1.0],
+            border_premul: [0.1, 0.1, 0.1, 1.0],
+            shadow: [0.0; 2],
+            flags: 0,
+            kind: 0,
+        };
+        frame.quads.push(badge);
+        let mut rt = rune::Runtime::new(
+            frame,
+            |f, _| render_bridge_frame("badge-test", f, Cursor::Default, None, |_| None),
+            (160.0, 60.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        // Base filled rect must NOT emit Rune's floored 1px border (`border_width` stays 0),
+        // while the exact 1.5pt ring renders as triangle geometry spanning the full badge bounds.
+        let fill_rect = rt
+            .instances
+            .iter()
+            .find(|q| q.kind() == Some(rune::render::Kind::Rect) && q.fill[3] > 0.5)
+            .expect("badge fill rect present");
+        assert!(
+            fill_rect.border[3] == 0.0,
+            "expected borderless fill base quad under fractional ring, got border={:?}",
+            fill_rect.border
+        );
+        let has_ring_tris = rt
+            .instances
+            .iter()
+            .any(|q| q.kind() == Some(rune::render::Kind::Triangle));
+        assert!(
+            has_ring_tris,
+            "expected exact subpixel ring triangles over badge fill"
+        );
+    }
+
+    #[test]
+    fn rune_full_circle_arc_closes_without_duplicate_and_quad_uses_24_segments() {
+        let full_arc = blood_bridge::Stroke {
+            ctrl: [100.0, 100.0, 0.0, 2.0 * PI],
+            end_w: [80.0, 0.0, 4.0],
+            ink_premul: [0.4, 0.2, 0.8, 1.0],
+            kind: STROKE_ARC,
+            clip_ix: u32::MAX,
+            flags: blood_bridge::abi::STROKE_CAP_ROUND,
+        };
+        let (arc_pts, closed) = tessellate_stroke_polyline(&full_arc);
+        assert!(closed, "full-circle round-capped arc must pass closed=true");
+        let expected_steps = adaptive_arc_steps(80.0, 2.0 * PI);
+        assert!(expected_steps >= 64);
+        assert_eq!(
+            arc_pts.len(),
+            expected_steps,
+            "closed full-circle arc must drop duplicate closing vertex"
+        );
+
+        let partial_arc = blood_bridge::Stroke {
+            ctrl: [100.0, 100.0, 0.0, PI],
+            ..full_arc
+        };
+        let (partial_pts, partial_closed) = tessellate_stroke_polyline(&partial_arc);
+        assert!(!partial_closed);
+        assert_eq!(partial_pts.len(), adaptive_arc_steps(80.0, PI) + 1);
+
+        let quad = blood_bridge::Stroke {
+            ctrl: [0.0, 0.0, 50.0, 80.0],
+            end_w: [100.0, 0.0, 2.0],
+            kind: STROKE_QUAD,
+            ..full_arc
+        };
+        let (quad_pts, quad_closed) = tessellate_stroke_polyline(&quad);
+        assert!(!quad_closed);
+        assert_eq!(
+            quad_pts.len(),
+            25,
+            "STROKE_QUAD must tessellate into 24 segments"
+        );
+    }
+
+    #[test]
+    fn rune_native_slot_is_not_wrapped_in_disable_rune_motion() {
+        let mut frame = Frame {
+            width: 240.0,
+            height: 120.0,
+            ..Frame::default()
+        };
+        frame.quads.push(Quad {
+            rect: [8.0, 8.0, 40.0, 24.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            border_w: 0.0,
+            fill_premul: [0.0, 0.0, 1.0, 1.0],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            flags: 0,
+            kind: 0,
+        });
+        frame.slots.push(NativeSlotRect {
+            slot_id: 1,
+            rect: [60.0, 10.0, 120.0, 40.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            flags: blood_bridge::abi::SURFACE_VISIBLE,
+        });
+        // Verify Blood POD quads snap immediately on a normal non-instant commit while the
+        // host `NativeSlot` child retains Rune motion (is NOT inside `disable_rune_motion`).
+        struct MotionSlotState {
+            frame: Frame,
+            slot_x: f32,
+        }
+        let state = MotionSlotState {
+            frame,
+            slot_x: 10.0,
+        };
+        fn view(s: &MotionSlotState, _cx: &mut rune::Cx<MotionSlotState>) -> El {
+            render_bridge_frame("slot-motion-rt", &s.frame, Cursor::Default, None, |slot| {
+                Some(
+                    el().key(format!("host-slot-{}", slot.slot_id))
+                        .size(40.0, 30.0)
+                        .absolute(s.slot_x, 0.0)
+                        .fill(Color {
+                            r: 0.0,
+                            g: 1.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                )
+            })
+        }
+        let mut rt = rune::Runtime::new(state, view, (240.0, 120.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _tx| {
+            s.frame.quads[0].rect[0] = 160.0;
+            s.slot_x = 50.0;
+        });
+        rt.frame(0.016);
+        let pod_x = rt
+            .instances
+            .iter()
+            .find(|q| {
+                q.kind() == Some(rune::render::Kind::Rect) && q.fill[2] > 0.9 && q.fill[1] < 0.1
+            })
+            .expect("Blood POD blue quad")
+            .rect[0];
+        let slot_x = rt
+            .instances
+            .iter()
+            .find(|q| {
+                q.kind() == Some(rune::render::Kind::Rect) && q.fill[1] > 0.9 && q.fill[2] < 0.1
+            })
+            .expect("Host slot green rect")
+            .rect[0];
+        assert!(
+            (pod_x - 160.0).abs() <= 0.5,
+            "Blood POD quad must snap immediately to x=160, got {pod_x}"
+        );
+        // Host slot moves from 60 + 10 = 70 toward 60 + 50 = 110 (not suppressed by instant_changes).
+        assert!(
+            slot_x > 70.0 && slot_x < 109.0,
+            "Host NativeSlot must retain Rune motion (interpolating 70 -> 110), got {slot_x}"
         );
     }
 }

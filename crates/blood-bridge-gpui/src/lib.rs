@@ -22,6 +22,7 @@ pub use blood_bridge::{
 };
 
 use std::collections::BTreeSet;
+use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -32,12 +33,13 @@ use blood_bridge::{ClipRect, Quad, Stroke, TextRun, Tri, keys, linear_premul_to_
 use gpui::{
     AnyElement, App, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, ClipboardItem,
     ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Font, FontFeatures,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta, ScrollEvent, Size, Style,
-    TextAlign, TextRun as GpuiRun, UTF16Selection, Window, bounds, canvas, deferred, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, size,
+    ElementInputHandler, EntityInputHandler, FillOptions, FillRule, FocusHandle, Focusable, Font,
+    FontFeatures, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, Point, Render, RenderImage,
+    Rgba, ScrollDelta, ScrollEvent, Size, StrokeOptions, Style, TextAlign, TextRun as GpuiRun,
+    UTF16Selection, Window, bounds, canvas, deferred, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
@@ -233,6 +235,80 @@ pub type SlotBuilder =
 /// Type alias for a callback receiving semantic [`BridgeEvent`] batches from Blood.
 pub type EventHandler = Arc<dyn Fn(&[BridgeEvent], &mut Window, &mut App) + Send + Sync>;
 
+/// Push-based wakeup action selected by [`WakeScheduler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeAction {
+    /// Cancel any pending frame/timer callback (0% idle CPU).
+    None,
+    /// Schedule a single `window.on_next_frame` callback tagged with `generation`.
+    NextFrame { generation: u64 },
+    /// Schedule a single timer callback for `delay_ns` tagged with `generation`.
+    Timer { generation: u64, delay_ns: u64 },
+}
+
+#[derive(Default)]
+struct WakeScheduler {
+    generation: u64,
+    next_frame_scheduled: bool,
+    armed: bool,
+}
+
+impl WakeScheduler {
+    fn plan(&mut self, wakeup: Wakeup, now_ns: u64) -> WakeAction {
+        match wakeup {
+            Wakeup::Idle => {
+                self.generation = self.generation.wrapping_add(1);
+                self.next_frame_scheduled = false;
+                self.armed = false;
+                WakeAction::None
+            }
+            Wakeup::Now => {
+                if self.next_frame_scheduled {
+                    WakeAction::None
+                } else {
+                    self.generation = self.generation.wrapping_add(1);
+                    self.next_frame_scheduled = true;
+                    self.armed = true;
+                    WakeAction::NextFrame {
+                        generation: self.generation,
+                    }
+                }
+            }
+            Wakeup::At(deadline_ns) => {
+                let delay_ns = deadline_ns.saturating_sub(now_ns).max(1_000_000);
+                self.generation = self.generation.wrapping_add(1);
+                self.next_frame_scheduled = false;
+                self.armed = true;
+                WakeAction::Timer {
+                    generation: self.generation,
+                    delay_ns,
+                }
+            }
+        }
+    }
+
+    fn on_next_frame_fired(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.next_frame_scheduled = false;
+        self.armed = false;
+        true
+    }
+
+    fn on_timer_fired(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.armed = false;
+        true
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
+    }
+}
+
 /// First-class GPUI view hosting any Blood [`BridgeSession`] with full
 /// dual-tier rendering, UTF-16-safe `EntityInputHandler` OS IME, cursor,
 /// clipboard, `deferred` interactive overlays, and `NativeSlot` mounting.
@@ -253,8 +329,7 @@ pub struct BloodBridgeView {
     on_events: Option<EventHandler>,
     use_intrinsic_measure: bool,
     fit_viewport: bool,
-    wake_generation: u64,
-    next_frame_scheduled: bool,
+    wake: WakeScheduler,
     _release_sub: gpui::Subscription,
 }
 
@@ -287,8 +362,7 @@ impl BloodBridgeView {
             on_events: None,
             use_intrinsic_measure: false,
             fit_viewport: false,
-            wake_generation: 0,
-            next_frame_scheduled: false,
+            wake: WakeScheduler::default(),
             _release_sub: release_sub,
         };
         this.refresh_gpu_image_cache();
@@ -418,6 +492,40 @@ impl BloodBridgeView {
         }
     }
 
+    fn schedule_wakeup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Push-based Wakeup scheduling (`Wakeup::Idle` schedules zero timers -> 0% idle CPU).
+        let now_ns = self.monotonic_now_ns();
+        match self.wake.plan(self.session.wakeup(), now_ns) {
+            WakeAction::None => {}
+            WakeAction::NextFrame { generation } => {
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.wake.on_next_frame_fired(generation) {
+                            let _ = this.dispatch_input(&BloodInput::Tick, window, cx);
+                        }
+                    });
+                });
+            }
+            WakeAction::Timer {
+                generation,
+                delay_ns,
+            } => {
+                cx.spawn_in(window, async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_nanos(delay_ns))
+                        .await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        if this.wake.on_timer_fired(generation) {
+                            let _ = this.dispatch_input(&BloodInput::Tick, window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn after_step(
         &mut self,
         events: Vec<BridgeEvent>,
@@ -433,46 +541,7 @@ impl BloodBridgeView {
             cx.write_to_clipboard(ClipboardItem::new_string(copied));
         }
 
-        // Push-based Wakeup scheduling (`Wakeup::Idle` schedules zero timers -> 0% idle CPU).
-        match self.session.wakeup() {
-            Wakeup::Idle => {
-                self.wake_generation = self.wake_generation.wrapping_add(1);
-                self.next_frame_scheduled = false;
-            }
-            Wakeup::Now => {
-                if !self.next_frame_scheduled {
-                    self.next_frame_scheduled = true;
-                    let weak = cx.entity().downgrade();
-                    let wake_gen = self.wake_generation;
-                    window.on_next_frame(move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.next_frame_scheduled = false;
-                            if this.wake_generation == wake_gen {
-                                let _ = this.dispatch_input(&BloodInput::Tick, window, cx);
-                            }
-                        });
-                    });
-                }
-            }
-            Wakeup::At(deadline_ns) => {
-                let now_ns = self.monotonic_now_ns();
-                let delay_ns = deadline_ns.saturating_sub(now_ns).max(1_000_000);
-                self.wake_generation = self.wake_generation.wrapping_add(1);
-                self.next_frame_scheduled = false;
-                let wake_gen = self.wake_generation;
-                cx.spawn_in(window, async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_nanos(delay_ns))
-                        .await;
-                    let _ = weak.update_in(cx, |this, window, cx| {
-                        if this.wake_generation == wake_gen {
-                            let _ = this.dispatch_input(&BloodInput::Tick, window, cx);
-                        }
-                    });
-                })
-                .detach();
-            }
-        }
+        self.schedule_wakeup(window, cx);
 
         if !events.is_empty()
             && let Some(cb) = self.on_events.clone()
@@ -740,17 +809,23 @@ impl EntityInputHandler for BloodBridgeView {
 
 impl Render for BloodBridgeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let mut resized = false;
         if self.fit_viewport && !self.use_intrinsic_measure {
             let vp = window.viewport_size();
             let vp_w = f32::from(vp.width).floor().max(1.0);
             let vp_h = f32::from(vp.height).floor().max(1.0);
             let cur = self.session.frame();
             if (cur.width - vp_w).abs() >= 1.0 || (cur.height - vp_h).abs() >= 1.0 {
-                let _ = self.session.resize(vp_w, vp_h);
+                resized = self.session.resize(vp_w, vp_h).is_ok();
             }
         }
         self.refresh_gpu_image_cache();
         self.flush_retired_images(window);
+        // Self-start push-based animation ticking if Blood opened already animating or if a
+        // viewport resize triggered an animation before any pointer/key event invoked `after_step`.
+        if resized || (self.session.wakeup() != Wakeup::Idle && !self.wake.is_armed()) {
+            self.schedule_wakeup(window, cx);
+        }
         let frame = self.session.frame();
         let cursor = blood_cursor_to_gpui(self.session.cursor());
         let gpu_image = if self.session.render_tier() == RenderTier::GpuPixels {
@@ -1248,6 +1323,190 @@ fn inherit_rounded_clip_corners(
     radii
 }
 
+/// Sanitize inherited clip radii without clamping to `min(w, h) * 0.5`, matching
+/// Blood's `win/shaders.hlsl` `clip_coverage` (`r > 0.01 && r < 1e9`).
+fn sanitize_clip_radii(radii: [f32; 4]) -> [f32; 4] {
+    radii.map(|r| {
+        if r.is_finite() && r > 0.01 && r < 1e9 {
+            r
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Return whether `p` lies inside or on the boundary of rounded rectangle `clip`.
+fn point_in_rounded_clip(p: [f32; 2], clip: &ClipRect) -> bool {
+    let [cx, cy, cw, ch] = clip.rect;
+    let [tl, tr, br, bl] = sanitize_clip_radii(clip.radii);
+    if p[0] < cx - 1e-3 || p[0] > cx + cw + 1e-3 || p[1] < cy - 1e-3 || p[1] > cy + ch + 1e-3 {
+        return false;
+    }
+    let outside_corner = |ccx: f32, ccy: f32, r: f32, sx: f32, sy: f32| -> bool {
+        if r <= 0.0 {
+            return false;
+        }
+        let u = sx * (p[0] - ccx);
+        let v = sy * (p[1] - ccy);
+        u > 0.0 && v > 0.0 && u * u + v * v > (r + 1e-3) * (r + 1e-3)
+    };
+    !outside_corner(cx + tl, cy + tl, tl, -1.0, -1.0)
+        && !outside_corner(cx + cw - tr, cy + tr, tr, 1.0, -1.0)
+        && !outside_corner(cx + cw - br, cy + ch - br, br, 1.0, 1.0)
+        && !outside_corner(cx + bl, cy + ch - bl, bl, -1.0, 1.0)
+}
+
+/// Return true when any rounded corner of `clip` trims the intersection of `rect` with `clip.rect`.
+fn rounded_clip_cuts_rect(rect: [f32; 4], clip: &ClipRect) -> bool {
+    let [tl, tr, br, bl] = sanitize_clip_radii(clip.radii);
+    if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+        return false;
+    }
+    let [cx, cy, cw, ch] = clip.rect;
+    let ix0 = rect[0].max(cx);
+    let iy0 = rect[1].max(cy);
+    let ix1 = (rect[0] + rect[2]).min(cx + cw);
+    let iy1 = (rect[1] + rect[3]).min(cy + ch);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return true;
+    }
+    let cuts = |px_x: f32, px_y: f32, ccx: f32, ccy: f32, r: f32, sx: f32, sy: f32| -> bool {
+        if r <= 0.0 {
+            return false;
+        }
+        let u = sx * (px_x - ccx);
+        let v = sy * (px_y - ccy);
+        u > 0.0 && v > 0.0 && u * u + v * v > r * r + 1e-4
+    };
+    cuts(ix0, iy0, cx + tl, cy + tl, tl, -1.0, -1.0)
+        || cuts(ix1, iy0, cx + cw - tr, cy + tr, tr, 1.0, -1.0)
+        || cuts(ix1, iy1, cx + cw - br, cy + ch - br, br, 1.0, 1.0)
+        || cuts(ix0, iy1, cx + bl, cy + ch - bl, bl, -1.0, 1.0)
+}
+
+/// Analytically intersect an axis-aligned rectangle with a rounded `ClipRect`, returning the
+/// clockwise boundary polygon vertices and its tight axis-aligned bounding rect `[x, y, w, h]`.
+/// Returns `None` when the intersection is empty.
+fn intersect_rect_with_rounded_clip(
+    rect: [f32; 4],
+    clip: &ClipRect,
+) -> Option<(Vec<[f32; 2]>, [f32; 4])> {
+    let [cx, cy, cw, ch] = clip.rect;
+    let ix0 = rect[0].max(cx);
+    let iy0 = rect[1].max(cy);
+    let ix1 = (rect[0] + rect[2]).min(cx + cw);
+    let iy1 = (rect[1] + rect[3]).min(cy + ch);
+    if ix1 - ix0 <= 1e-4 || iy1 - iy0 <= 1e-4 {
+        return None;
+    }
+    let [tl, tr, br, bl] = sanitize_clip_radii(clip.radii);
+    // Order: Top-Left, Top-Right, Bottom-Right, Bottom-Left (clockwise perimeter).
+    let corners = [
+        ([ix0, iy0], cx + tl, cy + tl, tl, -1.0f32, -1.0f32, true),
+        ([ix1, iy0], cx + cw - tr, cy + tr, tr, 1.0, -1.0, false),
+        ([ix1, iy1], cx + cw - br, cy + ch - br, br, 1.0, 1.0, true),
+        ([ix0, iy1], cx + bl, cy + ch - bl, bl, -1.0, 1.0, false),
+    ];
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(48);
+    let mut push_pt = |p: [f32; 2]| {
+        if let Some(last) = pts.last()
+            && (last[0] - p[0]).abs() < 1e-4
+            && (last[1] - p[1]).abs() < 1e-4
+        {
+            return;
+        }
+        pts.push(p);
+    };
+    for (sharp, ccx, ccy, r, sx, sy, ascending) in corners {
+        let u_min = (if sx > 0.0 { ix0 - ccx } else { ccx - ix1 }).max(0.0);
+        let u_max = if sx > 0.0 { ix1 - ccx } else { ccx - ix0 };
+        let v_min = (if sy > 0.0 { iy0 - ccy } else { ccy - iy1 }).max(0.0);
+        let v_max = if sy > 0.0 { iy1 - ccy } else { ccy - iy0 };
+        if r > 0.0 && u_max > 0.0 && v_max > 0.0 {
+            if u_min * u_min + v_min * v_min >= r * r - 1e-4 {
+                return None;
+            }
+            let t_lo = (v_min / r)
+                .clamp(0.0, 1.0)
+                .asin()
+                .max((u_max / r).clamp(0.0, 1.0).acos());
+            let t_hi = (u_min / r)
+                .clamp(0.0, 1.0)
+                .acos()
+                .min((v_max / r).clamp(0.0, 1.0).asin());
+            if t_hi - t_lo > 1e-4 {
+                let steps = ((t_hi - t_lo) * r / 1.0).ceil().clamp(4.0, 24.0) as usize;
+                for i in 0..=steps {
+                    let frac = i as f32 / steps as f32;
+                    let theta = if ascending {
+                        t_lo + (t_hi - t_lo) * frac
+                    } else {
+                        t_hi - (t_hi - t_lo) * frac
+                    };
+                    let (s, c) = theta.sin_cos();
+                    let p = [
+                        (ccx + sx * r * c).clamp(ix0, ix1),
+                        (ccy + sy * r * s).clamp(iy0, iy1),
+                    ];
+                    push_pt(p);
+                }
+                continue;
+            }
+        }
+        if point_in_rounded_clip(sharp, clip) {
+            push_pt(sharp);
+        }
+    }
+    if pts.len() >= 2
+        && let (Some(first), Some(last)) = (pts.first(), pts.last())
+        && (first[0] - last[0]).abs() < 1e-4
+        && (first[1] - last[1]).abs() < 1e-4
+    {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &[px_x, px_y] in &pts {
+        min_x = min_x.min(px_x);
+        min_y = min_y.min(px_y);
+        max_x = max_x.max(px_x);
+        max_y = max_y.max(px_y);
+    }
+    if max_x - min_x <= 1e-4 || max_y - min_y <= 1e-4 {
+        return None;
+    }
+    Some((pts, [min_x, min_y, max_x - min_x, max_y - min_y]))
+}
+
+fn build_polygon_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(origin.x + px(pts[0][0]), origin.y + px(pts[0][1])));
+    for &[px_x, px_y] in &pts[1..] {
+        builder.line_to(point(origin.x + px(px_x), origin.y + px(px_y)));
+    }
+    builder.close();
+    builder.build().ok()
+}
+
+fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
 /// Clamp a horizontal `STROKE_LINE` (such as `ColorSlider` alpha checkerboard rows) inside the
 /// horizontal chord of a rounded `ClipRect` so rectangular stroke caps never poke past pill ends.
 fn clamp_horizontal_stroke_to_rounded_clip(
@@ -1304,23 +1563,174 @@ fn clamp_horizontal_stroke_to_rounded_clip(
     }
 }
 
+/// Clamp corner radii to `min(w, h) * 0.5` and sanitize non-finite/negative values,
+/// matching Blood's `win/shaders.hlsl` SDF and GPUI's `Corners::clamp_radii_for_quad_size`.
+fn clamped_radii(rect: [f32; 4], radii: [f32; 4]) -> [f32; 4] {
+    let max_r = rect[2].min(rect[3]).max(0.0) * 0.5;
+    radii.map(|r| {
+        if r.is_finite() && r > 0.0 {
+            r.min(max_r)
+        } else {
+            0.0
+        }
+    })
+}
+
+fn clamped_corners(rect: [f32; 4], radii: [f32; 4]) -> Corners<Pixels> {
+    let r = clamped_radii(rect, radii);
+    Corners {
+        top_left: px(r[0]),
+        top_right: px(r[1]),
+        bottom_right: px(r[2]),
+        bottom_left: px(r[3]),
+    }
+}
+
+/// Append a closed rounded rectangle subpath to `builder` using cubic quarter-circles.
+/// `reverse == true` traces counter-clockwise for `FillRule::EvenOdd` inner cutouts.
+fn append_rounded_rect(
+    builder: &mut PathBuilder,
+    origin: Point<Pixels>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    reverse: bool,
+) {
+    const KAPPA: f32 = 0.552_284_8;
+    let [x, y, w, h] = rect;
+    let [tl, tr, br, bl] = clamped_radii(rect, radii);
+    let pt = |px_x: f32, px_y: f32| point(origin.x + px(px_x), origin.y + px(px_y));
+    let x1 = x + w;
+    let y1 = y + h;
+    if !reverse {
+        builder.move_to(pt(x + tl, y));
+        builder.line_to(pt(x1 - tr, y));
+        if tr > 0.0 {
+            let k = tr * KAPPA;
+            builder.cubic_bezier_to(pt(x1, y + tr), pt(x1 - tr + k, y), pt(x1, y + tr - k));
+        }
+        builder.line_to(pt(x1, y1 - br));
+        if br > 0.0 {
+            let k = br * KAPPA;
+            builder.cubic_bezier_to(pt(x1 - br, y1), pt(x1, y1 - br + k), pt(x1 - br + k, y1));
+        }
+        builder.line_to(pt(x + bl, y1));
+        if bl > 0.0 {
+            let k = bl * KAPPA;
+            builder.cubic_bezier_to(pt(x, y1 - bl), pt(x + bl - k, y1), pt(x, y1 - bl + k));
+        }
+        builder.line_to(pt(x, y + tl));
+        if tl > 0.0 {
+            let k = tl * KAPPA;
+            builder.cubic_bezier_to(pt(x + tl, y), pt(x, y + tl - k), pt(x + tl - k, y));
+        }
+    } else {
+        builder.move_to(pt(x + tl, y));
+        if tl > 0.0 {
+            let k = tl * KAPPA;
+            builder.cubic_bezier_to(pt(x, y + tl), pt(x + tl - k, y), pt(x, y + tl - k));
+        }
+        builder.line_to(pt(x, y1 - bl));
+        if bl > 0.0 {
+            let k = bl * KAPPA;
+            builder.cubic_bezier_to(pt(x + bl, y1), pt(x, y1 - bl + k), pt(x + bl - k, y1));
+        }
+        builder.line_to(pt(x1 - br, y1));
+        if br > 0.0 {
+            let k = br * KAPPA;
+            builder.cubic_bezier_to(pt(x1, y1 - br), pt(x1 - br + k, y1), pt(x1, y1 - br + k));
+        }
+        builder.line_to(pt(x1, y + tr));
+        if tr > 0.0 {
+            let k = tr * KAPPA;
+            builder.cubic_bezier_to(pt(x1 - tr, y), pt(x1, y + tr - k), pt(x1 - tr + k, y));
+        }
+        builder.line_to(pt(x + tl, y));
+    }
+    builder.close();
+}
+
+/// Build an exact inset rounded border ring under `FillRule::EvenOdd` so fractional widths
+/// (like Blood's `1.5pt` focus ring) avoid GPUI's `round_stroke_to_device_pixel` shrinkage to `1px`.
+fn build_rounded_ring_path(
+    origin: Point<Pixels>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    border_w: f32,
+) -> Option<Path> {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 || border_w <= 0.0 {
+        return None;
+    }
+    let outer_r = clamped_radii(rect, radii);
+    let mut builder = PathBuilder::default().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::EvenOdd,
+    }));
+    append_rounded_rect(&mut builder, origin, rect, outer_r, false);
+    let inner_w = w - 2.0 * border_w;
+    let inner_h = h - 2.0 * border_w;
+    if inner_w > 0.01 && inner_h > 0.01 {
+        let inner_rect = [x + border_w, y + border_w, inner_w, inner_h];
+        let inner_r = outer_r.map(|r| (r - border_w).max(0.0));
+        append_rounded_rect(&mut builder, origin, inner_rect, inner_r, true);
+    }
+    builder.build().ok()
+}
+
 fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Window) {
     if q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
         return;
     }
     let dark = frame.header.is_dark();
     let clip = q.effective_clip_rect(&frame.clips);
-    let eff_radii = inherit_rounded_clip_corners(q.rect, q.radii, clip);
+    let eff_radii = clamped_radii(q.rect, inherit_rounded_clip_corners(q.rect, q.radii, clip));
     let b = rect_to_bounds(origin, q.rect);
-    let corners = Corners {
-        top_left: px(eff_radii[0]),
-        top_right: px(eff_radii[1]),
-        bottom_right: px(eff_radii[2]),
-        bottom_left: px(eff_radii[3]),
-    };
+    let corners = clamped_corners(q.rect, eff_radii);
 
     if let Some((start_srgb, end_srgb, vertical)) = q.gradient_stops_srgb_blended(dark) {
         if start_srgb[3] <= 0.001 && end_srgb[3] <= 0.001 {
+            return;
+        }
+        // Narrow contiguous gradient bands (e.g. `ColorSlider` Hue's 24 strips, each ~9px wide
+        // inside a 9.5px-radius capsule) cannot rely on `gpui::quad`'s per-quad corner radius
+        // clamping (`min(w, h) * 0.5`). Clip analytically to the rounded `ClipRect` path so
+        // `paint_path` renders the exact capsule gradient with zero corner bleed.
+        if let Some(c) = clip
+            && !q.radii.iter().any(|&r| r > 0.0)
+            && rounded_clip_cuts_rect(q.rect, &c)
+        {
+            let Some((pts, clipped_bounds)) = intersect_rect_with_rounded_clip(q.rect, &c) else {
+                return;
+            };
+            let (t0, t1) = if vertical {
+                let h = q.rect[3].max(1e-4);
+                (
+                    ((clipped_bounds[1] - q.rect[1]) / h).clamp(0.0, 1.0),
+                    ((clipped_bounds[1] + clipped_bounds[3] - q.rect[1]) / h).clamp(0.0, 1.0),
+                )
+            } else {
+                let w = q.rect[2].max(1e-4);
+                (
+                    ((clipped_bounds[0] - q.rect[0]) / w).clamp(0.0, 1.0),
+                    ((clipped_bounds[0] + clipped_bounds[2] - q.rect[0]) / w).clamp(0.0, 1.0),
+                )
+            };
+            let adj_start = lerp_rgba(start_srgb, end_srgb, t0);
+            let adj_end = lerp_rgba(start_srgb, end_srgb, t1);
+            let angle = if vertical { 180.0 } else { 90.0 };
+            let bg: Background = linear_gradient(
+                angle,
+                linear_color_stop(srgb_to_hsla(adj_start), 0.0),
+                linear_color_stop(srgb_to_hsla(adj_end), 1.0),
+            );
+            let Some(path) = build_polygon_path(origin, &pts) else {
+                return;
+            };
+            let mask = ContentMask {
+                bounds: rect_to_bounds(origin, c.rect),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window.paint_path(path, bg);
+            });
             return;
         }
         let angle = if vertical { 180.0 } else { 90.0 };
@@ -1359,11 +1769,20 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
     if !has_fill && !has_border && !has_shadow {
         return;
     }
-    let border_widths = if has_border {
+    let has_frac_border = has_border && q.border_w.fract().abs() > 0.01;
+    let border_widths = if has_border && !has_frac_border {
         Edges::all(px(q.border_w))
     } else {
         Edges::default()
     };
+    let ring = if has_frac_border {
+        build_rounded_ring_path(origin, q.rect, eff_radii, q.border_w)
+    } else {
+        None
+    };
+    if !has_fill && !has_shadow && ring.is_none() {
+        return;
+    }
     let draw = |window: &mut Window| {
         if has_shadow {
             window.paint_drop_shadows(
@@ -1378,7 +1797,7 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
                 }],
             );
         }
-        if has_fill || has_border {
+        if has_fill || (has_border && !has_frac_border) {
             window.paint_quad(gpui::quad(
                 b,
                 corners,
@@ -1387,6 +1806,9 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
                 srgb_to_hsla(border_rgba),
                 BorderStyle::Solid,
             ));
+        }
+        if let Some(ring_path) = ring {
+            window.paint_path(ring_path, srgb_to_hsla(border_rgba));
         }
     };
     if let Some(c) = clip {
@@ -1438,25 +1860,183 @@ fn paint_tri(origin: Point<Pixels>, frame: &Frame, tri: &Tri, window: &mut Windo
     window.paint_path(path, color);
 }
 
-fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut Window) {
-    let color = srgb_to_hsla(st.color_srgb_blended(frame.header.is_dark()));
-    if color.a <= 0.001 || st.end_w[2] <= 0.0 {
-        return;
+fn adaptive_arc_steps(radius: f32, sweep: f32) -> usize {
+    let abs_sweep = sweep.abs();
+    let angle_steps = (abs_sweep / (PI / 32.0)).ceil() as usize;
+    let arc_len_steps = (radius.max(0.0) * abs_sweep / 2.0).ceil() as usize;
+    angle_steps.max(arc_len_steps).clamp(12, 128)
+}
+
+fn stroke_options_for(st: &Stroke) -> StrokeOptions {
+    let (line_cap, line_join) = if st.is_round_cap() {
+        (LineCap::Round, LineJoin::Round)
+    } else {
+        (LineCap::Butt, LineJoin::Miter)
+    };
+    StrokeOptions {
+        line_width: st.width(),
+        line_cap,
+        line_join,
+        ..StrokeOptions::default()
     }
-    let resolved_clip = st
-        .clip_index()
-        .and_then(|ix| frame.clips.get(ix))
-        .filter(|clip| clip.rect[2] > 0.0 && clip.rect[3] > 0.0);
-    let mut builder = PathBuilder::stroke(px(st.width()));
+}
+
+fn zero_length_round_dot(st: &Stroke) -> Option<([f32; 2], f32)> {
+    if !st.is_round_cap() {
+        return None;
+    }
+    let radius = st.width() * 0.5;
+    if radius <= 0.0 {
+        return None;
+    }
     match st.kind {
         STROKE_ARC => {
-            let pts = st.sample_arc(24);
-            if pts.len() < 2 {
-                return;
+            let r = st.end_w[0].max(0.0);
+            let sweep = (st.ctrl[3] - st.ctrl[2]).abs();
+            if r <= 1e-4 {
+                Some(([st.ctrl[0], st.ctrl[1]], radius))
+            } else if sweep <= 1e-4 {
+                let (s, c) = st.ctrl[2].sin_cos();
+                Some(([st.ctrl[0] + r * c, st.ctrl[1] + r * s], radius))
+            } else {
+                None
             }
-            builder.move_to(point(origin.x + px(pts[0][0]), origin.y + px(pts[0][1])));
-            for pt in &pts[1..] {
+        }
+        STROKE_QUAD => {
+            let p0 = [st.ctrl[0], st.ctrl[1]];
+            let c = [st.ctrl[2], st.ctrl[3]];
+            let p1 = [st.end_w[0], st.end_w[1]];
+            let d1 = (c[0] - p0[0]).hypot(c[1] - p0[1]);
+            let d2 = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            (d1 <= 1e-3 && d2 <= 1e-3).then_some((p0, radius))
+        }
+        _ => {
+            let d = (st.end_w[0] - st.ctrl[0]).hypot(st.end_w[1] - st.ctrl[1]);
+            (d <= 1e-3).then_some(([st.ctrl[0], st.ctrl[1]], radius))
+        }
+    }
+}
+
+fn build_circle_path(origin: Point<Pixels>, center: [f32; 2], radius: f32) -> Option<Path> {
+    if radius <= 0.0 {
+        return None;
+    }
+    let rect = [
+        center[0] - radius,
+        center[1] - radius,
+        radius * 2.0,
+        radius * 2.0,
+    ];
+    let mut builder = PathBuilder::fill();
+    append_rounded_rect(&mut builder, origin, rect, [radius; 4], false);
+    builder.build().ok()
+}
+
+fn build_annular_sector_path(
+    origin: Point<Pixels>,
+    cx: f32,
+    cy: f32,
+    r_in: f32,
+    r_out: f32,
+    a0: f32,
+    a1: f32,
+) -> Option<Path> {
+    let sweep = a1 - a0;
+    if r_out <= 0.0 || sweep.abs() <= 1e-5 {
+        return None;
+    }
+    let is_full_circle = sweep.abs() >= 2.0 * PI - 1e-3;
+    if is_full_circle {
+        let mut builder = PathBuilder::default().with_style(PathStyle::Fill(FillOptions {
+            fill_rule: FillRule::EvenOdd,
+        }));
+        append_rounded_rect(
+            &mut builder,
+            origin,
+            [cx - r_out, cy - r_out, r_out * 2.0, r_out * 2.0],
+            [r_out; 4],
+            false,
+        );
+        if r_in > 1e-3 {
+            append_rounded_rect(
+                &mut builder,
+                origin,
+                [cx - r_in, cy - r_in, r_in * 2.0, r_in * 2.0],
+                [r_in; 4],
+                true,
+            );
+        }
+        return builder.build().ok();
+    }
+    let steps = adaptive_arc_steps(r_out, sweep);
+    let mut builder = PathBuilder::fill();
+    let pt = |ang: f32, r: f32| {
+        let (s, c) = ang.sin_cos();
+        point(origin.x + px(cx + r * c), origin.y + px(cy + r * s))
+    };
+    builder.move_to(pt(a0, r_out));
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        builder.line_to(pt(a0 + sweep * t, r_out));
+    }
+    if r_in <= 1e-3 {
+        builder.line_to(point(origin.x + px(cx), origin.y + px(cy)));
+    } else {
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            builder.line_to(pt(a0 + sweep * t, r_in));
+        }
+    }
+    builder.close();
+    builder.build().ok()
+}
+
+fn build_stroke_path(
+    origin: Point<Pixels>,
+    st: &Stroke,
+    resolved_clip: Option<&ClipRect>,
+) -> Option<Path> {
+    if let Some((center, radius)) = zero_length_round_dot(st) {
+        return build_circle_path(origin, center, radius);
+    }
+    if st.kind == STROKE_ARC && !st.is_round_cap() {
+        let r = st.end_w[0].max(0.0);
+        let half_w = st.width() * 0.5;
+        return build_annular_sector_path(
+            origin,
+            st.ctrl[0],
+            st.ctrl[1],
+            (r - half_w).max(0.0),
+            r + half_w,
+            st.ctrl[2],
+            st.ctrl[3],
+        );
+    }
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(stroke_options_for(st)));
+    match st.kind {
+        STROKE_ARC => {
+            let r = st.end_w[0].max(0.0);
+            let sweep = st.ctrl[3] - st.ctrl[2];
+            let is_full_circle = sweep.abs() >= 2.0 * PI - 1e-3;
+            let steps = adaptive_arc_steps(r, sweep);
+            let pts = st.sample_arc(steps);
+            if pts.len() < 2 {
+                return None;
+            }
+            let draw_pts = if is_full_circle {
+                &pts[..pts.len() - 1]
+            } else {
+                &pts[..]
+            };
+            builder.move_to(point(
+                origin.x + px(draw_pts[0][0]),
+                origin.y + px(draw_pts[0][1]),
+            ));
+            for pt in &draw_pts[1..] {
                 builder.line_to(point(origin.x + px(pt[0]), origin.y + px(pt[1])));
+            }
+            if is_full_circle {
+                builder.close();
             }
         }
         STROKE_QUAD => {
@@ -1469,14 +2049,25 @@ fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut 
         STROKE_LINE => {
             let mut a = [st.ctrl[0], st.ctrl[1]];
             let mut b = [st.end_w[0], st.end_w[1]];
-            if let Some(clip) = resolved_clip {
-                let Some((ca, cb)) =
-                    clamp_horizontal_stroke_to_rounded_clip(a, b, st.end_w[2], clip)
-                else {
-                    return;
-                };
-                a = ca;
-                b = cb;
+            if let Some(clip) = resolved_clip
+                && (a[1] - b[1]).abs() <= 0.5
+                && (a[0] - b[0]).abs() > 1e-3
+            {
+                if !st.is_round_cap() {
+                    if clip.radii.iter().any(|&r| r > 0.0) {
+                        let half_w = st.end_w[2];
+                        let y = 0.5 * (a[1] + b[1]);
+                        let x0 = a[0].min(b[0]);
+                        let bar_rect = [x0, y - half_w, (b[0] - a[0]).abs(), half_w * 2.0];
+                        let (pts, _) = intersect_rect_with_rounded_clip(bar_rect, clip)?;
+                        return build_polygon_path(origin, &pts);
+                    }
+                } else {
+                    let (ca, cb) =
+                        clamp_horizontal_stroke_to_rounded_clip(a, b, st.end_w[2], clip)?;
+                    a = ca;
+                    b = cb;
+                }
             }
             builder.move_to(point(origin.x + px(a[0]), origin.y + px(a[1])));
             builder.line_to(point(origin.x + px(b[0]), origin.y + px(b[1])));
@@ -1488,7 +2079,19 @@ fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut 
             builder.line_to(p1);
         }
     }
-    let Ok(path) = builder.build() else {
+    builder.build().ok()
+}
+
+fn paint_stroke(origin: Point<Pixels>, frame: &Frame, st: &Stroke, window: &mut Window) {
+    let color = srgb_to_hsla(st.color_srgb_blended(frame.header.is_dark()));
+    if color.a <= 0.001 || st.end_w[2] <= 0.0 {
+        return;
+    }
+    let resolved_clip = st
+        .clip_index()
+        .and_then(|ix| frame.clips.get(ix))
+        .filter(|clip| clip.rect[2] > 0.0 && clip.rect[3] > 0.0);
+    let Some(path) = build_stroke_path(origin, st, resolved_clip) else {
         return;
     };
     if let Some(clip) = resolved_clip {
@@ -2053,5 +2656,312 @@ mod tests {
             a[0]
         );
         assert_eq!(b[0], 26.0);
+    }
+
+    #[test]
+    fn clamped_radii_match_pill_caps_and_sanitize_invalid_values() {
+        assert_eq!(
+            clamped_radii([10.0, 20.0, 120.0, 36.0], [999.0, 18.0, -4.0, f32::NAN]),
+            [18.0, 18.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            clamped_radii([0.0, 0.0, 16.0, 32.0], [20.0; 4]),
+            [8.0, 8.0, 8.0, 8.0]
+        );
+        assert_eq!(clamped_radii([0.0, 0.0, 0.0, 12.0], [6.0; 4]), [0.0; 4]);
+    }
+
+    #[test]
+    fn strokes_support_round_caps_dots_annular_sectors_and_full_circles() {
+        let origin = point(px(0.0), px(0.0));
+        // Zero-length round-capped line (`Sparkline` endpoint dot).
+        let dot = Stroke {
+            ctrl: [48.0, 12.0, 0.0, 0.0],
+            end_w: [48.0, 12.0, 3.0],
+            ink_premul: [0.6, 0.05, 0.1, 1.0],
+            kind: STROKE_LINE,
+            clip_ix: u32::MAX,
+            flags: blood_bridge::abi::STROKE_CAP_ROUND,
+        };
+        assert_eq!(zero_length_round_dot(&dot), Some(([48.0, 12.0], 3.0)));
+        assert!(build_stroke_path(origin, &dot, None).is_some());
+
+        // Round-capped arc uses round caps/joins and scales segment density with radius.
+        let round_arc = Stroke {
+            ctrl: [100.0, 100.0, -PI * 0.5, PI * 1.45],
+            end_w: [80.0, 0.0, 6.0],
+            ink_premul: [0.4, 0.2, 0.8, 1.0],
+            kind: STROKE_ARC,
+            clip_ix: u32::MAX,
+            flags: blood_bridge::abi::STROKE_CAP_ROUND,
+        };
+        let opts = stroke_options_for(&round_arc);
+        assert_eq!(opts.line_cap, LineCap::Round);
+        assert_eq!(opts.line_join, LineJoin::Round);
+        assert!(
+            adaptive_arc_steps(80.0, PI * 1.95) >= 64,
+            "large-radius arcs need smooth high-density chords"
+        );
+        assert!(zero_length_round_dot(&round_arc).is_none());
+        assert!(build_stroke_path(origin, &round_arc, None).is_some());
+
+        // Full-circle round-capped arc closes cleanly without duplicating endpoints.
+        let full_round_arc = Stroke {
+            ctrl: [100.0, 100.0, 0.0, 2.0 * PI],
+            ..round_arc
+        };
+        assert!(build_stroke_path(origin, &full_round_arc, None).is_some());
+
+        // Butt-capped partial annular sector (`DonutChart`), full-circle track (`RadialChart`),
+        // and zero-inner-radius pie wedge (`PieChart`) all produce valid solid fill paths.
+        let donut = Stroke {
+            flags: 0,
+            ..round_arc
+        };
+        assert_eq!(stroke_options_for(&donut).line_cap, LineCap::Butt);
+        assert!(build_stroke_path(origin, &donut, None).is_some());
+        let full_track = Stroke {
+            ctrl: [100.0, 100.0, 0.0, 2.0 * PI],
+            flags: 0,
+            ..round_arc
+        };
+        assert!(build_stroke_path(origin, &full_track, None).is_some());
+        let pie = Stroke {
+            ctrl: [100.0, 100.0, 0.0, PI * 0.5],
+            end_w: [20.0, 0.0, 20.0],
+            flags: 0,
+            ..donut
+        };
+        assert!(build_stroke_path(origin, &pie, None).is_some());
+
+        // Degenerate butt-capped dot produces no filled circle.
+        let butt_dot = Stroke { flags: 0, ..dot };
+        assert_eq!(zero_length_round_dot(&butt_dot), None);
+    }
+
+    #[test]
+    fn hue_slider_bands_and_skeleton_clip_exactly_to_rounded_rect() {
+        let origin = point(px(0.0), px(0.0));
+        // Hue slider capsule `[390, 759, 223, 19]`, `r = 9.5`, band 0 width `9px` (< `r`!).
+        let capsule = ClipRect {
+            rect: [390.0, 759.0, 223.0, 19.0],
+            radii: [9.5; 4],
+        };
+        let band0 = [390.0, 759.0, 9.0, 19.0];
+        let band1 = [399.0, 759.0, 9.0, 19.0];
+        let band_mid = [450.0, 759.0, 9.0, 19.0];
+        let band_last = [604.0, 759.0, 9.0, 19.0];
+        assert!(rounded_clip_cuts_rect(band0, &capsule));
+        assert!(rounded_clip_cuts_rect(band1, &capsule));
+        assert!(!rounded_clip_cuts_rect(band_mid, &capsule));
+        assert!(rounded_clip_cuts_rect(band_last, &capsule));
+
+        let (pts0, b0) = intersect_rect_with_rounded_clip(band0, &capsule).expect("band 0 visible");
+        assert!(
+            pts0.len() >= 10,
+            "band 0 must trace full curved capsule arc"
+        );
+        for &p in &pts0 {
+            assert!(
+                point_in_rounded_clip(p, &capsule),
+                "vertex {p:?} escaped capsule clip!"
+            );
+        }
+        // Top-left corner at x=390, y=759 must be excluded; vertex at x=390 sits near mid-height.
+        assert!((b0[0] - 390.0).abs() < 1e-3 && (b0[2] - 9.0).abs() < 1e-3);
+        let left_ys: Vec<f32> = pts0
+            .iter()
+            .filter(|p| (p[0] - 390.0).abs() < 0.05)
+            .map(|p| p[1])
+            .collect();
+        assert!(
+            left_ys.iter().all(|&y| (y - 768.5).abs() < 1.5),
+            "expected curved left cap centered at y=768.5, got {left_ys:?}"
+        );
+        assert!(build_polygon_path(origin, &pts0).is_some());
+
+        // Rightmost band stays strictly inside the capsule's right arc as well.
+        let (pts_last, _) =
+            intersect_rect_with_rounded_clip(band_last, &capsule).expect("band last visible");
+        assert!(pts_last.iter().all(|&p| point_in_rounded_clip(p, &capsule)));
+
+        // Non-zero horizontal round-capped stroke inside a capsule clip is trimmed to the chord,
+        // while a zero-length round dot survives intact (preserving `Sparkline` endpoint dot).
+        let round_horiz = Stroke {
+            ctrl: [390.0, 768.5, 0.0, 0.0],
+            end_w: [440.0, 768.5, 9.5],
+            ink_premul: [0.8, 0.1, 0.1, 1.0],
+            kind: STROKE_LINE,
+            clip_ix: 0,
+            flags: blood_bridge::abi::STROKE_CAP_ROUND,
+        };
+        let (ra, rb) =
+            clamp_horizontal_stroke_to_rounded_clip([390.0, 768.5], [440.0, 768.5], 9.5, &capsule)
+                .expect("round horizontal stroke survives");
+        assert!((ra[0] - 399.5).abs() < 1e-3 && (rb[0] - 440.0).abs() < 1e-3);
+        assert!(build_stroke_path(origin, &round_horiz, Some(&capsule)).is_some());
+
+        let dot = Stroke {
+            ctrl: [392.0, 761.0, 0.0, 0.0],
+            end_w: [392.0, 761.0, 3.0],
+            ink_premul: [0.6, 0.05, 0.1, 1.0],
+            kind: STROKE_LINE,
+            clip_ix: 0,
+            flags: blood_bridge::abi::STROKE_CAP_ROUND,
+        };
+        assert!(build_stroke_path(origin, &dot, Some(&capsule)).is_some());
+
+        // Skeleton: full-height butt-capped horizontal STROKE_LINE inside rounded ClipRect (`r=4`).
+        let skel_clip = ClipRect {
+            rect: [366.0, 330.0, 200.0, 20.0],
+            radii: [4.0; 4],
+        };
+        let skel = Stroke {
+            ctrl: [366.0, 340.0, 0.0, 0.0],
+            end_w: [566.0, 340.0, 10.0],
+            ink_premul: [0.9, 0.9, 0.9, 1.0],
+            kind: STROKE_LINE,
+            clip_ix: 0,
+            flags: 0,
+        };
+        let (skel_pts, skel_bounds) =
+            intersect_rect_with_rounded_clip([366.0, 330.0, 200.0, 20.0], &skel_clip)
+                .expect("skeleton bar visible");
+        assert!(
+            (skel_bounds[0] - 366.0).abs() < 1e-3 && (skel_bounds[2] - 200.0).abs() < 1e-3,
+            "skeleton must span full [366, 566] without 4px inset, got {skel_bounds:?}"
+        );
+        assert!(
+            skel_pts
+                .iter()
+                .all(|&p| point_in_rounded_clip(p, &skel_clip))
+        );
+        assert!(
+            !skel_pts
+                .iter()
+                .any(|&p| (p[0] - 366.0).abs() < 0.01 && (p[1] - 330.0).abs() < 0.01),
+            "skeleton sharp top-left corner must be rounded off"
+        );
+        assert!(build_stroke_path(origin, &skel, Some(&skel_clip)).is_some());
+    }
+
+    #[test]
+    fn focus_ring_path_preserves_fractional_width_and_symmetric_inset() {
+        let origin = point(px(0.0), px(0.0));
+        // Verify exact clamped outer/inner ring bounds and radii for Button, ToggleButton, Switch.
+        let cases = [
+            // (pill_rect, pill_r, border_w)
+            ([32.0f32, 131.0, 124.0, 35.0], 17.5f32, 1.5f32), // Button
+            ([176.0, 131.0, 96.0, 35.0], 17.5, 1.5),          // ToggleButton
+            ([210.0, 210.0, 44.0, 24.0], 12.0, 1.5),          // Switch
+        ];
+        for ([px_x, px_y, pw, ph], pr, bw) in cases {
+            let ring_rect = [px_x - 3.5, px_y - 3.5, pw + 7.0, ph + 7.0];
+            let ring_radii = [pr + 3.5; 4];
+            let outer_r = clamped_radii(ring_rect, ring_radii);
+            let inner_rect = [
+                ring_rect[0] + bw,
+                ring_rect[1] + bw,
+                ring_rect[2] - 2.0 * bw,
+                ring_rect[3] - 2.0 * bw,
+            ];
+            let inner_r = clamped_radii(inner_rect, outer_r.map(|r| (r - bw).max(0.0)));
+            // Outer and inner rects are symmetrically inset by exact `border_w` on all 4 sides.
+            assert!((inner_rect[0] - ring_rect[0] - bw).abs() < 1e-4);
+            assert!((inner_rect[1] - ring_rect[1] - bw).abs() < 1e-4);
+            assert!(
+                ((ring_rect[0] + ring_rect[2]) - (inner_rect[0] + inner_rect[2]) - bw).abs() < 1e-4
+            );
+            assert!(
+                ((ring_rect[1] + ring_rect[3]) - (inner_rect[1] + inner_rect[3]) - bw).abs() < 1e-4
+            );
+            assert!(
+                outer_r
+                    .iter()
+                    .zip(inner_r.iter())
+                    .all(|(o, i)| (o - i - bw).abs() < 1e-4)
+            );
+            assert!(build_rounded_ring_path(origin, ring_rect, ring_radii, bw).is_some());
+        }
+        // Tiny box smaller than `2 * border_w` fills cleanly without panicking.
+        assert!(build_rounded_ring_path(origin, [0.0, 0.0, 2.0, 2.0], [1.0; 4], 1.5).is_some());
+        assert!(build_rounded_ring_path(origin, [0.0, 0.0, 0.0, 10.0], [0.0; 4], 1.5).is_none());
+
+        // Filled + fractional 1.5pt border badge (`chip.blood:51`) builds a valid inset ring.
+        let badge_rect = [10.0f32, 20.0, 64.0, 22.0];
+        let badge_radii = [11.0; 4];
+        assert!(build_rounded_ring_path(origin, badge_rect, badge_radii, 1.5).is_some());
+        // Inherited clip radii > min(w, h) * 0.5 are NOT shrunk, matching Blood `clip_coverage`.
+        let oversize = ClipRect {
+            rect: [0.0, 0.0, 20.0, 10.0],
+            radii: [12.0, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(sanitize_clip_radii(oversize.radii), [12.0, 0.0, 0.0, 0.0]);
+        assert!(rounded_clip_cuts_rect([0.0, 0.0, 20.0, 10.0], &oversize));
+        let (ov_pts, ov_bounds) =
+            intersect_rect_with_rounded_clip([0.0, 0.0, 20.0, 10.0], &oversize)
+                .expect("oversize-radius clip intersection");
+        // Independent circle-equation check against (cx=12, cy=12, r=12) — NOT reusing helper.
+        let expected_min_x = 12.0 - (12.0f32 * 12.0 - 2.0 * 2.0).sqrt();
+        assert!(
+            (ov_bounds[0] - expected_min_x).abs() < 0.02,
+            "expected un-shrunk min_x={expected_min_x}, got {}",
+            ov_bounds[0]
+        );
+        assert!((ov_bounds[0] + ov_bounds[2] - 20.0).abs() < 1e-3);
+        assert!(ov_bounds[1].abs() < 1e-3 && (ov_bounds[1] + ov_bounds[3] - 10.0).abs() < 1e-3);
+        for &[x, y] in &ov_pts {
+            assert!((0.0..=20.001).contains(&x) && (0.0..=10.001).contains(&y));
+            if x < 12.0 && y < 12.0 {
+                let d2 = (x - 12.0) * (x - 12.0) + (y - 12.0) * (y - 12.0);
+                assert!(
+                    d2 <= 12.0 * 12.0 + 0.05,
+                    "vertex ({x}, {y}) escaped r=12 circle (d2={d2})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wake_scheduler_ticks_continuously_cancels_stale_and_idles_at_zero_timers() {
+        let mut sched = WakeScheduler::default();
+        assert_eq!(sched.plan(Wakeup::Idle, 1_000_000), WakeAction::None);
+        assert!(!sched.is_armed());
+
+        let WakeAction::NextFrame { generation: g1 } = sched.plan(Wakeup::Now, 1_000_000) else {
+            panic!("expected NextFrame for Wakeup::Now");
+        };
+        assert!(sched.is_armed());
+        // Duplicate Wakeup::Now while frame callback is pending schedules nothing extra.
+        assert_eq!(sched.plan(Wakeup::Now, 2_000_000), WakeAction::None);
+
+        // Idle cancels pending generation so late callback becomes a no-op.
+        assert_eq!(sched.plan(Wakeup::Idle, 3_000_000), WakeAction::None);
+        assert!(!sched.is_armed());
+        assert!(!sched.on_next_frame_fired(g1));
+
+        // Transitioning Now -> idle -> Now: stale g1 callback must NOT clear active g2 flag!
+        let WakeAction::NextFrame { generation: g2 } = sched.plan(Wakeup::Now, 4_000_000) else {
+            panic!("expected NextFrame for second Wakeup::Now");
+        };
+        assert!(!sched.on_next_frame_fired(g1));
+        assert!(sched.is_armed());
+        assert!(sched.on_next_frame_fired(g2));
+        assert!(!sched.is_armed());
+
+        // Wakeup::At arms a single timer for remaining duration; Wakeup::Now supersedes it.
+        let WakeAction::Timer {
+            generation: gt,
+            delay_ns,
+        } = sched.plan(Wakeup::At(20_000_000), 5_000_000)
+        else {
+            panic!("expected Timer for Wakeup::At");
+        };
+        assert_eq!(delay_ns, 15_000_000);
+        let WakeAction::NextFrame { generation: g3 } = sched.plan(Wakeup::Now, 6_000_000) else {
+            panic!("expected NextFrame superseding Timer");
+        };
+        assert!(!sched.on_timer_fired(gt));
+        assert!(sched.on_next_frame_fired(g3));
     }
 }
