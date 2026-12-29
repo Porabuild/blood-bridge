@@ -86,6 +86,10 @@ impl BinWriter {
         self.bytes.extend_from_slice(&data[..len as usize]);
     }
 
+    pub fn write_raw(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+    }
+
     pub fn write_str(&mut self, s: &str) {
         self.write_bytes(s.as_bytes());
     }

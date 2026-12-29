@@ -20,6 +20,7 @@ pub const FLAG_CLIPBOARD_DIRTY: u32 = 128u32
 pub const FLAG_IME_ACTIVE: u32 = 256u32
 pub const FLAG_IME_CANCEL: u32 = 512u32
 pub const FLAG_GPU_PIXELS_READY: u32 = 1024u32
+pub const FLAG_DARK: u32 = 2048u32
 
 // Pointer cursor discriminants (`header[21]`), matching `ui.PointerCursor.raw()`.
 pub const CURSOR_DEFAULT: u32 = 0u32

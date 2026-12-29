@@ -23,8 +23,9 @@ pub mod tree;
 pub use abi::{
     A11yNode, BRIDGE_ABI_VERSION, BloodInput, BridgeEvent, BridgeHeader, ClipRect, CursorKind,
     EditOp, Frame, HEADER_WORDS, HostEventKind, HostVTable, ImeState, NativeSlotRect, PixelFormat,
-    PixelFrame, Quad, RenderTier, Stroke, TextRun, Tri, Wakeup, keys, linear_to_srgb_channel,
-    unpremul_linear, unpremul_srgb,
+    PixelFrame, Quad, RenderTier, Stroke, TextRun, Tri, Wakeup, keys,
+    linear_premul_to_rune_srgb_blend, linear_premul_to_srgb_blend, linear_to_srgb_channel,
+    srgb_to_linear_channel, unpremul_linear, unpremul_srgb,
 };
 pub use codec::{BinReader, BinWriter};
 pub use dylib::{BridgeError, DynamicBridgeLibrary, DynamicTransport};

@@ -278,6 +278,29 @@ impl WidgetTree {
         self.push_node(parent, KIND_SCROLL, 0, "", |w| props.encode(w))
     }
 
+    /// Append all nodes from `other` underneath `parent`, preserving internal parent links.
+    pub fn append_subtree(&mut self, parent: NodeId, other: &Self) -> Option<NodeId> {
+        let bytes = other.finish();
+        let decoded = decode_tree_envelope(&bytes)?;
+        let base = self.node_count;
+        let mut first = None;
+        for node in decoded.nodes {
+            let mapped_parent = if node.parent == NodeId::ROOT {
+                parent
+            } else {
+                NodeId(base + node.parent.0)
+            };
+            let id =
+                self.try_push_node(mapped_parent, node.kind, node.action_id, node.key, |w| {
+                    w.write_raw(node.payload)
+                })?;
+            if first.is_none() {
+                first = Some(id);
+            }
+        }
+        first
+    }
+
     /// Serialize the complete `BWT1` binary envelope into a byte buffer.
     #[must_use]
     pub fn finish(&self) -> Vec<u8> {

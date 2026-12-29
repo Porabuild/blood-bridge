@@ -17,6 +17,7 @@ pub const FLAG_CLIPBOARD_DIRTY: u32 = 1 << 7;
 pub const FLAG_IME_ACTIVE: u32 = 1 << 8;
 pub const FLAG_IME_CANCEL: u32 = 1 << 9;
 pub const FLAG_GPU_PIXELS_READY: u32 = 1 << 10;
+pub const FLAG_DARK: u32 = 1 << 11;
 
 // POD plane strides
 pub const QUAD_STRIDE_F32: usize = 23;
@@ -55,6 +56,9 @@ pub const QUAD_DRAW_BAND_MASK: u32 = 0xFF00;
 pub const STROKE_LINE: u32 = 0;
 pub const STROKE_QUAD: u32 = 1;
 pub const STROKE_ARC: u32 = 2;
+
+// Stroke flag bits (`ui.engine.StrokeInst.meta[2]`)
+pub const STROKE_CAP_ROUND: u32 = 1;
 
 // Surface/NativeSlot flags (`SurfaceWire.flags`)
 pub const SURFACE_VISIBLE: u32 = 1;
@@ -430,6 +434,11 @@ impl BridgeHeader {
     }
 
     #[must_use]
+    pub const fn is_dark(&self) -> bool {
+        (self.flags & FLAG_DARK) != 0
+    }
+
+    #[must_use]
     pub const fn ime_state(&self) -> ImeState {
         ImeState {
             active: (self.flags & FLAG_IME_ACTIVE) != 0,
@@ -470,6 +479,17 @@ pub fn linear_to_srgb_channel(c: f32) -> f32 {
     }
 }
 
+/// Convert encoded sRGB `[0, 1]` to linear sRGB `[0, 1]`.
+#[must_use]
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.040_45 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Un-premultiply linear RGBA to straight linear RGBA.
 #[must_use]
 pub fn unpremul_linear(rgba: [f32; 4]) -> [f32; 4] {
@@ -495,6 +515,77 @@ pub fn unpremul_srgb(rgba: [f32; 4]) -> [f32; 4] {
         linear_to_srgb_channel(lin[1]),
         linear_to_srgb_channel(lin[2]),
         lin[3],
+    ]
+}
+
+/// Convert a linear-premultiplied ink authored for Blood's linear GPU blender into
+/// an equivalent straight sRGB `[r, g, b, a]` for sRGB-blending Tier 2 hosts
+/// (such as GPUI D3D11 / Windows sRGB surfaces).
+///
+/// Opaque colors (`a >= 0.999`) bypass untouched via [`unpremul_srgb`]. Translucent
+/// colors keep their true straight sRGB hue `lin_to_srgb(premul / a)` un-distorted
+/// and solve for the scalar sRGB alpha `a_srgb` whose blend over the active theme
+/// ground best matches Blood's linear blend — smoothly approaching `a` as
+/// `src_srgb -> g_srgb` so ground-colored fades (such as `ScrollShadow`) never hit
+/// a divide-by-near-zero singularity or lose fade opacity.
+#[must_use]
+pub fn linear_premul_to_srgb_blend(rgba: [f32; 4], dark_ground: bool) -> [f32; 4] {
+    let a = rgba[3].clamp(0.0, 1.0);
+    if a <= 1e-5 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    if a >= 0.999 {
+        return unpremul_srgb(rgba);
+    }
+    let src_lin = [
+        (rgba[0] / a).clamp(0.0, 1.0),
+        (rgba[1] / a).clamp(0.0, 1.0),
+        (rgba[2] / a).clamp(0.0, 1.0),
+    ];
+    let src_srgb = [
+        linear_to_srgb_channel(src_lin[0]),
+        linear_to_srgb_channel(src_lin[1]),
+        linear_to_srgb_channel(src_lin[2]),
+    ];
+    let g_lin = if dark_ground { 0.018_f32 } else { 0.960_f32 };
+    let g_srgb = linear_to_srgb_channel(g_lin);
+    let out_srgb = [
+        linear_to_srgb_channel(src_lin[0] * a + g_lin * (1.0 - a)),
+        linear_to_srgb_channel(src_lin[1] * a + g_lin * (1.0 - a)),
+        linear_to_srgb_channel(src_lin[2] * a + g_lin * (1.0 - a)),
+    ];
+    let mut dot = 0.0_f32;
+    let mut norm2 = 0.0_f32;
+    for i in 0..3 {
+        let ds = src_srgb[i] - g_srgb;
+        let do_ = out_srgb[i] - g_srgb;
+        dot += do_ * ds;
+        norm2 += ds * ds;
+    }
+    // By L'Hopital's rule, `(f(g + a*e) - f(g)) / (f(g + e) - f(g)) -> a` as `e -> 0`,
+    // so blending smoothly toward `a` when `norm2` is tiny eliminates any singularity
+    // without introducing a discontinuity.
+    let a_srgb = if norm2 > 1e-6 {
+        let matched = (dot / norm2).clamp(0.0, 1.0);
+        let weight = norm2 / (norm2 + 1e-5);
+        (a * (1.0 - weight) + matched * weight).clamp(0.0, 1.0)
+    } else {
+        a
+    };
+    [src_srgb[0], src_srgb[1], src_srgb[2], a_srgb]
+}
+
+/// Variant of [`linear_premul_to_srgb_blend`] returning linear RGB channels paired
+/// with the sRGB-compensated alpha for hosts that accept linear RGB inputs and
+/// encode to sRGB prior to sRGB alpha blending.
+#[must_use]
+pub fn linear_premul_to_rune_srgb_blend(rgba: [f32; 4], dark_ground: bool) -> [f32; 4] {
+    let s = linear_premul_to_srgb_blend(rgba, dark_ground);
+    [
+        srgb_to_linear_channel(s[0]),
+        srgb_to_linear_channel(s[1]),
+        srgb_to_linear_channel(s[2]),
+        s[3],
     ]
 }
 
@@ -544,28 +635,73 @@ impl Quad {
     }
 
     #[must_use]
+    pub fn fill_srgb_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_srgb_blend(self.fill_premul, dark_ground)
+    }
+
+    #[must_use]
+    pub fn border_srgb_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_srgb_blend(self.border_premul, dark_ground)
+    }
+
+    #[must_use]
+    pub fn fill_rune_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_rune_srgb_blend(self.fill_premul, dark_ground)
+    }
+
+    #[must_use]
+    pub fn border_rune_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_rune_srgb_blend(self.border_premul, dark_ground)
+    }
+
+    /// Subtle elevation shadow alpha matching Blood's theme elevation layers.
+    #[must_use]
+    pub fn shadow_alpha(&self, dark_ground: bool) -> f32 {
+        if self.is_gradient() || self.shadow[0] <= 0.5 {
+            return 0.0;
+        }
+        if dark_ground {
+            if self.is_overlay() { 0.0 } else { 0.36 }
+        } else if self.is_overlay() || self.shadow[0] > 4.0 {
+            0.08
+        } else {
+            0.04
+        }
+    }
+
+    #[must_use]
     pub const fn draw_band(&self) -> u8 {
         ((self.flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT) as u8
+    }
+
+    /// Resolve effective clip rectangle and corner radii (`frame.clips[flags >> 16]`
+    /// under `QUAD_CLIP_INDEX`, falling back to inline `self.clip` with square corners).
+    #[must_use]
+    pub fn effective_clip_rect(&self, clips: &[ClipRect]) -> Option<ClipRect> {
+        if (self.flags & QUAD_CLIP_INDEX) != 0 {
+            let slot = (self.flags >> 16) as usize;
+            if let Some(&c) = clips.get(slot)
+                && c.rect[2] > 0.0
+                && c.rect[3] > 0.0
+            {
+                return Some(c);
+            }
+        }
+        if self.has_clip() {
+            Some(ClipRect {
+                rect: self.clip,
+                radii: [0.0; 4],
+            })
+        } else {
+            None
+        }
     }
 
     /// Resolve effective clip rect (`frame.clips[flags >> 16]` under `QUAD_CLIP_INDEX`,
     /// falling back to inline `self.clip`).
     #[must_use]
     pub fn effective_clip(&self, clips: &[ClipRect]) -> Option<[f32; 4]> {
-        if (self.flags & QUAD_CLIP_INDEX) != 0 {
-            let slot = (self.flags >> 16) as usize;
-            if let Some(c) = clips.get(slot)
-                && c.rect[2] > 0.0
-                && c.rect[3] > 0.0
-            {
-                return Some(c.rect);
-            }
-        }
-        if self.has_clip() {
-            Some(self.clip)
-        } else {
-            None
-        }
+        self.effective_clip_rect(clips).map(|c| c.rect)
     }
 
     #[must_use]
@@ -578,11 +714,11 @@ impl Quad {
         if !self.is_gradient() {
             return None;
         }
-        Some((
+        let (start, end) = match_transparent_gradient_stop(
             unpremul_linear(self.fill_premul),
             unpremul_linear(self.border_premul),
-            self.shadow[0] > 0.5,
-        ))
+        );
+        Some((start, end, self.shadow[0] > 0.5))
     }
 
     #[must_use]
@@ -590,12 +726,58 @@ impl Quad {
         if !self.is_gradient() {
             return None;
         }
-        Some((
+        let (start, end) = match_transparent_gradient_stop(
             unpremul_srgb(self.fill_premul),
             unpremul_srgb(self.border_premul),
-            self.shadow[0] > 0.5,
-        ))
+        );
+        Some((start, end, self.shadow[0] > 0.5))
     }
+
+    #[must_use]
+    pub fn gradient_stops_srgb_blended(
+        &self,
+        dark_ground: bool,
+    ) -> Option<([f32; 4], [f32; 4], bool)> {
+        if !self.is_gradient() {
+            return None;
+        }
+        let (start, end) = match_transparent_gradient_stop(
+            linear_premul_to_srgb_blend(self.fill_premul, dark_ground),
+            linear_premul_to_srgb_blend(self.border_premul, dark_ground),
+        );
+        Some((start, end, self.shadow[0] > 0.5))
+    }
+
+    #[must_use]
+    pub fn gradient_stops_rune_blended(
+        &self,
+        dark_ground: bool,
+    ) -> Option<([f32; 4], [f32; 4], bool)> {
+        if !self.is_gradient() {
+            return None;
+        }
+        let (start, end) = match_transparent_gradient_stop(
+            linear_premul_to_rune_srgb_blend(self.fill_premul, dark_ground),
+            linear_premul_to_rune_srgb_blend(self.border_premul, dark_ground),
+        );
+        Some((start, end, self.shadow[0] > 0.5))
+    }
+}
+
+/// Preserve the visible endpoint's RGB hue on a fully transparent gradient stop so
+/// straight-alpha / HSLA host gradient interpolators match premultiplied fades cleanly
+/// without mid-ramp darkening (e.g. `ScrollShadow` transparent-to-white fades).
+fn match_transparent_gradient_stop(mut a: [f32; 4], mut b: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    if a[3] <= 1e-4 && b[3] > 1e-4 {
+        a[0] = b[0];
+        a[1] = b[1];
+        a[2] = b[2];
+    } else if b[3] <= 1e-4 && a[3] > 1e-4 {
+        b[0] = a[0];
+        b[1] = a[1];
+        b[2] = a[2];
+    }
+    (a, b)
 }
 
 /// One Gouraud-shaded triangle emitted by Blood (charts, rings, icons).
@@ -615,6 +797,11 @@ impl Tri {
     #[must_use]
     pub const fn is_overlay(&self) -> bool {
         (self.flags & QUAD_OVERLAY) != 0
+    }
+
+    #[must_use]
+    pub const fn draw_band(&self) -> u8 {
+        ((self.flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT) as u8
     }
 
     #[must_use]
@@ -645,6 +832,16 @@ impl Stroke {
     }
 
     #[must_use]
+    pub const fn is_round_cap(&self) -> bool {
+        (self.flags & STROKE_CAP_ROUND) != 0
+    }
+
+    #[must_use]
+    pub const fn draw_band(&self) -> u8 {
+        ((self.flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT) as u8
+    }
+
+    #[must_use]
     pub const fn clip_index(&self) -> Option<usize> {
         if self.clip_ix == u32::MAX {
             None
@@ -667,6 +864,16 @@ impl Stroke {
     #[must_use]
     pub fn color_srgb(&self) -> [f32; 4] {
         unpremul_srgb(self.ink_premul)
+    }
+
+    #[must_use]
+    pub fn color_srgb_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_srgb_blend(self.ink_premul, dark_ground)
+    }
+
+    #[must_use]
+    pub fn color_rune_blended(&self, dark_ground: bool) -> [f32; 4] {
+        linear_premul_to_rune_srgb_blend(self.ink_premul, dark_ground)
     }
 
     /// Sample arc stroke points along `[start_rad..=end_rad]` when `kind == STROKE_ARC`.
@@ -708,6 +915,7 @@ pub struct TextRun {
     pub rgba: [u8; 4],
     pub face: u8,
     pub align: u8,
+    pub draw_band: u8,
 }
 
 impl TextRun {
@@ -719,6 +927,11 @@ impl TextRun {
     #[must_use]
     pub const fn align_kind(&self) -> u8 {
         self.align & RUN_ALIGN_MASK
+    }
+
+    #[must_use]
+    pub const fn draw_band(&self) -> u8 {
+        self.draw_band
     }
 
     #[must_use]
@@ -929,5 +1142,136 @@ impl Frame {
             || self.tris.iter().any(Tri::is_overlay)
             || self.strokes.iter().any(Stroke::is_overlay)
             || self.runs.iter().any(TextRun::is_overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_premul_to_srgb_blend_inverts_linear_scrim_for_srgb_hosts() {
+        // Opaque color stays identical to unpremul_srgb.
+        let opaque = [0.25, 0.05, 0.12, 1.0];
+        assert_eq!(
+            linear_premul_to_srgb_blend(opaque, false),
+            unpremul_srgb(opaque)
+        );
+
+        // Modal black scrim authored with linear alpha = 0.78 (matching sRGB 50% over white).
+        let scrim = linear_premul_to_srgb_blend([0.0, 0.0, 0.0, 0.78], false);
+        assert!(
+            scrim[3] > 0.45 && scrim[3] < 0.56,
+            "expected ~0.50 sRGB scrim alpha, got {}",
+            scrim[3]
+        );
+
+        // Rune linear RGB + sRGB-compensated alpha keeps matching alpha.
+        let rune_scrim = linear_premul_to_rune_srgb_blend([0.0, 0.0, 0.0, 0.78], false);
+        assert!((rune_scrim[3] - scrim[3]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scroll_shadow_ground_fade_preserves_neutral_chroma_and_opacity() {
+        // Light theme background (`[0.927, 0.921, 0.909]` linear) faded across
+        // ScrollShadow stops `a = 0.0, 0.56, 0.89, 1.0`.
+        let bg = [0.927_f32, 0.921_f32, 0.909_f32];
+        let expected_srgb = [
+            linear_to_srgb_channel(bg[0]),
+            linear_to_srgb_channel(bg[1]),
+            linear_to_srgb_channel(bg[2]),
+        ];
+
+        let zero = linear_premul_to_srgb_blend([0.0, 0.0, 0.0, 0.0], false);
+        assert_eq!(zero, [0.0, 0.0, 0.0, 0.0]);
+
+        for a in [0.56_f32, 0.89_f32, 1.0_f32] {
+            let premul = [bg[0] * a, bg[1] * a, bg[2] * a, a];
+            let out = linear_premul_to_srgb_blend(premul, false);
+            for ch in 0..3 {
+                assert!(
+                    (out[ch] - expected_srgb[ch]).abs() < 1e-4,
+                    "expected neutral sRGB channel {ch}={} at a={a}, got {}",
+                    expected_srgb[ch],
+                    out[ch]
+                );
+            }
+            assert!(
+                (out[3] - a).abs() < 0.03,
+                "expected fade alpha near {a}, got {}",
+                out[3]
+            );
+            let chroma_spread = out[0].max(out[1]).max(out[2]) - out[0].min(out[1]).min(out[2]);
+            assert!(
+                chroma_spread < 0.02,
+                "expected neutral off-white (no brown tint), spread={chroma_spread} out={out:?}"
+            );
+        }
+
+        // Exact ground-luminance match (`src_lin == g_lin = 0.960`) must not collapse to zero alpha.
+        let exact_ground =
+            linear_premul_to_srgb_blend([0.960 * 0.65, 0.960 * 0.65, 0.960 * 0.65, 0.65], false);
+        assert!((exact_ground[3] - 0.65).abs() < 1e-3);
+        assert!(exact_ground[0] > 0.95 && exact_ground[2] > 0.95);
+    }
+
+    #[test]
+    fn match_transparent_gradient_stop_preserves_visible_endpoint_rgb() {
+        let off_white = [0.967, 0.964, 0.958, 0.56];
+        let (a, b) = match_transparent_gradient_stop([0.0, 0.0, 0.0, 0.0], off_white);
+        assert_eq!(a, [0.967, 0.964, 0.958, 0.0]);
+        assert_eq!(b, off_white);
+
+        let (a2, b2) = match_transparent_gradient_stop(off_white, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(a2, off_white);
+        assert_eq!(b2, [0.967, 0.964, 0.958, 0.0]);
+
+        let other = [0.967, 0.964, 0.958, 0.89];
+        assert_eq!(
+            match_transparent_gradient_stop(off_white, other),
+            (off_white, other)
+        );
+    }
+
+    #[test]
+    fn quad_effective_clip_rect_preserves_indexed_radii() {
+        let clips = [ClipRect {
+            rect: [10.0, 20.0, 200.0, 20.0],
+            radii: [9.5, 9.5, 9.5, 9.5],
+        }];
+        let q = Quad {
+            rect: [10.0, 20.0, 40.0, 20.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            border_w: 0.0,
+            fill_premul: [1.0, 0.0, 0.0, 1.0],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            flags: QUAD_CLIP_INDEX,
+            kind: QUAD_KIND_RECT,
+        };
+        assert_eq!(q.effective_clip_rect(&clips), Some(clips[0]));
+        assert_eq!(q.effective_clip(&clips), Some(clips[0].rect));
+    }
+
+    #[test]
+    fn stroke_cap_and_draw_band_bits_decode_cleanly() {
+        let butt = Stroke {
+            ctrl: [0.0; 4],
+            end_w: [10.0, 0.0, 4.0],
+            ink_premul: [1.0, 0.0, 0.0, 1.0],
+            kind: STROKE_ARC,
+            clip_ix: u32::MAX,
+            flags: 2 << QUAD_DRAW_BAND_SHIFT,
+        };
+        assert!(!butt.is_round_cap());
+        assert_eq!(butt.draw_band(), 2);
+
+        let round = Stroke {
+            flags: STROKE_CAP_ROUND | (3 << QUAD_DRAW_BAND_SHIFT),
+            ..butt
+        };
+        assert!(round.is_round_cap());
+        assert_eq!(round.draw_band(), 3);
     }
 }

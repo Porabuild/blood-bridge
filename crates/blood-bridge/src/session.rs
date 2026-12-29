@@ -670,6 +670,7 @@ impl BridgeSession {
                 ],
                 face: ((face_align >> 8) & 0xff) as u8,
                 align: (face_align & 0xff) as u8,
+                draw_band: ((face_align >> 16) & 0xff) as u8,
             });
         }
         out
@@ -765,11 +766,14 @@ struct MockState {
     clipboard: Option<String>,
     preedit: String,
     step_count: u32,
+    steps: Vec<(u32, u32, i32, i32)>,
     last_rpc: Option<(u32, Vec<u8>)>,
     events: Vec<BridgeEvent>,
     quads: Vec<Quad>,
     runs: Vec<TextRun>,
     text: String,
+    a11y: Vec<A11yNode>,
+    names: String,
     slots: Vec<NativeSlotRect>,
     pixels: Option<(u32, u32, PixelFormat, Vec<u8>)>,
     cursor: CursorKind,
@@ -791,6 +795,12 @@ impl MockTransport {
         let mut s = self.state.lock().unwrap();
         s.text = text.into();
         s.runs = runs;
+    }
+
+    pub fn set_a11y(&self, names: impl Into<String>, nodes: Vec<A11yNode>) {
+        let mut s = self.state.lock().unwrap();
+        s.names = names.into();
+        s.a11y = nodes;
     }
 
     pub fn set_slots(&self, slots: Vec<NativeSlotRect>) {
@@ -837,6 +847,12 @@ impl MockTransport {
         self.state.lock().unwrap().destroyed.clone()
     }
 
+    /// Recorded `(kind, mods, a, b)` tuples passed to [`BridgeTransport::step`].
+    #[must_use]
+    pub fn recorded_steps(&self) -> Vec<(u32, u32, i32, i32)> {
+        self.state.lock().unwrap().steps.clone()
+    }
+
     fn fill_header(s: &mut MockState, out: &mut [u32; HEADER_WORDS]) {
         out.fill(0);
         s.step_count += 1;
@@ -855,8 +871,10 @@ impl MockTransport {
         out[1] = flags;
         out[2] = s.quads.len() as u32;
         out[5] = s.runs.len() as u32;
+        out[7] = s.a11y.len() as u32;
         out[8] = s.slots.len() as u32;
         out[9] = s.text.len() as u32;
+        out[10] = s.names.len() as u32;
         out[11] = s.events.len() as u32;
         out[12] = s.events.iter().map(|e| e.payload.len() as u32).sum();
         out[19] = (s.wakeup_deadline_ns & 0xffff_ffff) as u32;
@@ -906,13 +924,14 @@ impl BridgeTransport for MockTransport {
         &self,
         _handle: u64,
         _now_ns: u64,
-        _kind: u32,
-        _mods: u32,
-        _a: i32,
-        _b: i32,
+        kind: u32,
+        mods: u32,
+        a: i32,
+        b: i32,
         header_out: &mut [u32; HEADER_WORDS],
     ) -> Result<(), BridgeError> {
         let mut s = self.state.lock().unwrap();
+        s.steps.push((kind, mods, a, b));
         Self::fill_header(&mut s, header_out);
         Ok(())
     }
@@ -1032,7 +1051,8 @@ impl BridgeTransport for MockTransport {
             out_u32[uo] = r.byte_off;
             out_u32[uo + 1] = r.byte_len;
             out_u32[uo + 2] = u32::from_be_bytes(r.rgba);
-            out_u32[uo + 3] = (u32::from(r.face) << 8) | u32::from(r.align);
+            out_u32[uo + 3] =
+                (u32::from(r.draw_band) << 16) | (u32::from(r.face) << 8) | u32::from(r.align);
         }
         n
     }
@@ -1044,12 +1064,32 @@ impl BridgeTransport for MockTransport {
         n
     }
 
-    fn read_names(&self, _handle: u64, _out: &mut [u8]) -> usize {
-        0
+    fn read_names(&self, _handle: u64, out: &mut [u8]) -> usize {
+        let s = self.state.lock().unwrap();
+        let n = s.names.len().min(out.len());
+        out[..n].copy_from_slice(&s.names.as_bytes()[..n]);
+        n
     }
 
-    fn read_a11y(&self, _handle: u64, _out_f32: &mut [f32], _out_u32: &mut [u32]) -> usize {
-        0
+    fn read_a11y(&self, _handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize {
+        let s = self.state.lock().unwrap();
+        let n = s
+            .a11y
+            .len()
+            .min(out_f32.len() / A11Y_STRIDE_F32)
+            .min(out_u32.len() / A11Y_STRIDE_U32);
+        for (i, a) in s.a11y.iter().take(n).enumerate() {
+            let fo = i * A11Y_STRIDE_F32;
+            out_f32[fo..fo + 4].copy_from_slice(&a.rect);
+            let uo = i * A11Y_STRIDE_U32;
+            out_u32[uo] = a.label_at;
+            out_u32[uo + 1] = a.label_len;
+            out_u32[uo + 2] = a.value_at;
+            out_u32[uo + 3] = a.value_len;
+            out_u32[uo + 4] = a.role;
+            out_u32[uo + 5] = a.flags;
+        }
+        n
     }
 
     fn read_slots(&self, _handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize {
@@ -1200,5 +1240,40 @@ mod tests {
         let handle = session.handle();
         drop(session);
         assert_eq!(mock.destroyed_handles(), vec![handle]);
+    }
+
+    #[test]
+    fn mock_transport_set_a11y_populates_frame_nodes_and_names() {
+        let mock = MockTransport::new();
+        mock.set_a11y(
+            "Filteralpha",
+            vec![A11yNode {
+                rect: [12.0, 24.0, 180.0, 32.0],
+                label_at: 0,
+                label_len: 6,
+                value_at: 6,
+                value_len: 5,
+                role: 8,
+                flags: 1,
+            }],
+        );
+        let session = BridgeSession::open(
+            Arc::clone(&mock) as Arc<dyn BridgeTransport>,
+            320.0,
+            200.0,
+            1.0,
+            RenderTier::VectorPod,
+            &[],
+        )
+        .unwrap();
+        let frame = session.frame();
+        assert_eq!(frame.header.a11y, 1);
+        assert_eq!(frame.header.name_bytes, 11);
+        assert_eq!(frame.a11y.len(), 1);
+        assert_eq!(frame.a11y[0].rect, [12.0, 24.0, 180.0, 32.0]);
+        assert_eq!(frame.a11y[0].role, 8);
+        assert_eq!(frame.a11y[0].flags, 1);
+        assert_eq!(frame.a11y[0].label(&frame.names), "Filter");
+        assert_eq!(frame.a11y[0].value(&frame.names), "alpha");
     }
 }
