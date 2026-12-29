@@ -1,4 +1,4 @@
-"""Canonical Python reference codec matching `blood.bridge` and `blood-bridge` byte-for-byte."""
+"""Canonical Python reference codec matching `blood_bridge` and `blood-bridge` byte-for-byte."""
 
 from __future__ import annotations
 

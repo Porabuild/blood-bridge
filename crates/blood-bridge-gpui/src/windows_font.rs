@@ -128,7 +128,7 @@ mod patcher {
         instance_count: usize,
         instance_size: usize,
         wght_idx: usize,
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "windows"))]
         opsz_idx: Option<usize>,
     }
 
@@ -143,13 +143,13 @@ mod patcher {
                 return None;
             }
             let mut wght_idx = None;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "windows"))]
             let mut opsz_idx = None;
             for i in 0..axis_count {
                 let off = axes_offset.checked_add(i.checked_mul(axis_size)?)?;
                 match fvar.get(off..off.checked_add(4)?)? {
                     b"wght" => wght_idx = Some(i),
-                    #[cfg(test)]
+                    #[cfg(all(test, target_os = "windows"))]
                     b"opsz" => opsz_idx = Some(i),
                     _ => {}
                 }
@@ -159,7 +159,7 @@ mod patcher {
                 instance_count,
                 instance_size,
                 wght_idx: wght_idx?,
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "windows"))]
                 opsz_idx,
             })
         }

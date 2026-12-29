@@ -1,9 +1,9 @@
-/// Canonical C-ABI constants, header layout, and POD plane strides for `blood.bridge`.
+/// Canonical C-ABI constants, header layout, and POD plane strides for `blood_bridge`.
 ///
 /// This module is completely framework-agnostic and design-system-agnostic so any
 /// Blood `ui.App<Msg>` module can expose the same binary protocol to Rune, GPUI,
 /// WebGPU/WASM, or any custom native host.
-namespace blood.bridge
+namespace blood_bridge
 
 pub const BRIDGE_ABI_VERSION: u32 = 1u32
 pub const HEADER_WORDS: u64 = 48u64

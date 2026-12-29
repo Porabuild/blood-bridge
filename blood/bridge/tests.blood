@@ -1,5 +1,5 @@
-/// Unit tests for `blood.bridge` binary codec, event outbox, and generic `BridgeHost`.
-namespace blood.bridge
+/// Unit tests for `blood_bridge` binary codec, event outbox, and generic `BridgeHost`.
+namespace blood_bridge
 
 test "BinWriter and BinReader round-trip scalars, floats, Unicode, and embedded NULs" {
     let w = BinWriter.new()

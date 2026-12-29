@@ -2,11 +2,11 @@
 
 Framework-agnostic Blood-to-native UI and fast-backend FFI runtime, `HostVTable`, dual-tier GPU/POD renderer, and schema-driven binary protocol generator (`BWT1`).
 
-## Packages & Crates (`v0.1.0`)
+## Packages & Crates (`v0.1.1`)
 
 | Path | Artifact | Runtime / Dependencies |
 | --- | --- | --- |
-| `blood/bridge/` | `blood.bridge` | Blood `0.0.25` (`ui`, `ui.web`) |
+| `blood/bridge/` | `blood_bridge` | Blood `0.0.25` (`ui`, `ui.web`) |
 | `crates/blood-bridge/` | `blood-bridge` | Rust 2024 (`1.101`), zero external runtime dependencies |
 | `crates/blood-bridge-rune/` | `blood-bridge-rune` | Rust 2024 (`1.101`), `blood-bridge`, `rune` |
 | `crates/blood-bridge-gpui/` | `blood-bridge-gpui` | Rust 2024 (`1.101`), `blood-bridge`, `gpui = "=0.3.0"` |
@@ -18,26 +18,26 @@ Framework-agnostic Blood-to-native UI and fast-backend FFI runtime, `HostVTable`
 - **48-word `BridgeHeader`:** Primitive counts, push-based `Wakeup` (`Idle` / `At(deadline_ns)` / `Now`), `CursorKind`, focus & IME cursor rect, intrinsic base-layer bounds, and monotonic frame/pixel sequence counters.
 - **Binary Widget-Tree Envelope (`BWT1`, `OP_COMMIT_TREE = 0x4257_0001`):** Little-endian arena supporting built-in containers (`KIND_STACK`, `KIND_ROW`, `KIND_NATIVE_SLOT`, `KIND_SCROLL`) and schema-generated widget payloads.
 
-## Usage (`v0.1.0`)
+## Usage (`v0.1.1`)
 
 ### Blood (`package.blood`)
 
 ```blood
-Dep { name: "blood.bridge", source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.1.0", path: "blood/bridge" } }
+Dep { name: "blood_bridge", source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.1.1", path: "blood/bridge" } }
 ```
 
 ### Rust (`Cargo.toml`)
 
 ```toml
-blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.0" }
-blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.0" }
-blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.0" }
+blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
+blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
+blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
 ```
 
 ### `blood-bindgen` (Python CLI)
 
 ```sh
-python -m pip install --no-deps "git+https://github.com/Porabuild/blood-bridge.git@v0.1.0#subdirectory=tools/blood-bindgen"
+python -m pip install --no-deps "git+https://github.com/Porabuild/blood-bridge.git@v0.1.1#subdirectory=tools/blood-bindgen"
 blood-bindgen --help
 ```
 

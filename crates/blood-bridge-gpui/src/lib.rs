@@ -2275,16 +2275,19 @@ pub fn blood_font_for_gpui_in_app(
     mono_family: Option<&'static str>,
     cx: &mut App,
 ) -> Font {
-    let mut font = blood_font_for_gpui(base, face, font_size, mono_family);
     #[cfg(target_os = "windows")]
-    if face == 1 && ensure_blood_fonts_registered(cx) {
-        font.family = blood_windows_medium_sans_family(font_size.max(6.0)).into();
+    {
+        let mut font = blood_font_for_gpui(base, face, font_size, mono_family);
+        if face == 1 && ensure_blood_fonts_registered(cx) {
+            font.family = blood_windows_medium_sans_family(font_size.max(6.0)).into();
+        }
+        font
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = cx;
+        blood_font_for_gpui(base, face, font_size, mono_family)
     }
-    font
 }
 
 /// Map a Blood `ui.FACE_*` slot and point size onto a GPUI [`Font`] matching Blood's native

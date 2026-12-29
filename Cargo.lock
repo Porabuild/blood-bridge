@@ -215,11 +215,11 @@ dependencies = [
 
 [[package]]
 name = "blood-bridge"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "blood-bridge-gpui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blood-bridge",
  "gpui",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "blood-bridge-rune"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blood-bridge",
  "rune",

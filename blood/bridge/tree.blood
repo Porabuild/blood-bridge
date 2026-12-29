@@ -13,7 +13,7 @@
 ///     - `action_id: u32`
 ///     - `key: str` (`u32 len + UTF-8 bytes`; empty means auto-generated stable key)
 ///     - `payload_len: u32` + `[u8; payload_len]` (typed widget properties encoded via `BinWriter`)
-namespace blood.bridge
+namespace blood_bridge
 
 pub const BWT1_MAGIC: u32 = 0x42575431u32
 pub const BWT1_VERSION: u16 = 1u16

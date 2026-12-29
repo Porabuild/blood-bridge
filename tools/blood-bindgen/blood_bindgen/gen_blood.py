@@ -1,4 +1,4 @@
-"""Blood code generator for `blood-bindgen` targeting `blood.bridge`."""
+"""Blood code generator for `blood-bindgen` targeting `blood_bridge`."""
 
 from __future__ import annotations
 
@@ -203,8 +203,8 @@ def _emit_struct_codec(
     lines.append("")
 
     if emit_encode:
-        lines.append(f"/// Encode `{name}` into a little-endian `blood.bridge.BinWriter`.")
-        lines.append(f"pub fn {name}.encode(v: {name}, mut w: blood.bridge.BinWriter) {{")
+        lines.append(f"/// Encode `{name}` into a little-endian `blood_bridge.BinWriter`.")
+        lines.append(f"pub fn {name}.encode(v: {name}, mut w: blood_bridge.BinWriter) {{")
         if not fields:
             lines.append("    let _ = v")
             lines.append("    let _ = w")
@@ -214,9 +214,9 @@ def _emit_struct_codec(
         lines.append("")
 
     if emit_decode:
-        lines.append(f"/// Decode `{name}` from a `blood.bridge.BinReader` over `data`.")
+        lines.append(f"/// Decode `{name}` from a `blood_bridge.BinReader` over `data`.")
         lines.append(
-            f"pub fn {name}.decode(mut r: blood.bridge.BinReader, data: [u8]) -> Option<{name}> {{"
+            f"pub fn {name}.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<{name}> {{"
         )
         if not fields:
             lines.append("    let _ = r")
@@ -242,7 +242,7 @@ def _emit_struct_codec(
         fn_name = f"decode_{to_snake_case(name)}"
         lines.append(f"/// Decode `{name}` from a complete standalone byte slice (rejecting trailing bytes).")
         lines.append(f"pub fn {fn_name}(data: [u8]) -> Option<{name}> {{")
-        lines.append("    let r = blood.bridge.BinReader.new()")
+        lines.append("    let r = blood_bridge.BinReader.new()")
         lines.append(f"    let .Some(out) = {name}.decode(mut r, data) else {{ return .None }}")
         lines.append("    if !r.is_eof(data) { return .None }")
         mv_out = "" if is_copy else "move "
@@ -303,7 +303,7 @@ def generate_blood(schema: BridgeSchema) -> str:
         lines.append("")
 
     if schema.events:
-        lines.append("// Semantic event tags emitted through `blood.bridge.EventOutbox`.")
+        lines.append("// Semantic event tags emitted through `blood_bridge.EventOutbox`.")
         for ev in schema.events:
             c = f"EV_{to_screaming_snake(ev.name)}"
             lines.append(f"/// {ev.doc or f'Event tag {ev.name}.'}")
@@ -365,7 +365,7 @@ def generate_blood(schema: BridgeSchema) -> str:
         lines.append(
             f"pub fn write_{to_snake_case(rpc.name)}_reply(reply: {rep_name}, mut out: [u8]) -> u32 {{"
         )
-        lines.append("    let w = blood.bridge.BinWriter.new()")
+        lines.append("    let w = blood_bridge.BinWriter.new()")
         lines.append("    reply.encode(mut w)")
         lines.append("    let n = w.bytes.len()")
         lines.append("    if n > out.len() { return n.to_u32() }")
@@ -388,11 +388,11 @@ def generate_blood(schema: BridgeSchema) -> str:
                 emit_slice_decode=True,
             )
         )
-        lines.append(f"/// Push `{ev_struct}` into a `blood.bridge.EventOutbox`.")
+        lines.append(f"/// Push `{ev_struct}` into a `blood_bridge.EventOutbox`.")
         lines.append(
-            f"pub fn emit_{to_snake_case(ev.name)}(mut outbox: blood.bridge.EventOutbox, action_id: u32, payload: {ev_struct}) {{"
+            f"pub fn emit_{to_snake_case(ev.name)}(mut outbox: blood_bridge.EventOutbox, action_id: u32, payload: {ev_struct}) {{"
         )
-        lines.append("    let w = blood.bridge.BinWriter.new()")
+        lines.append("    let w = blood_bridge.BinWriter.new()")
         lines.append("    payload.encode(mut w)")
         lines.append(f"    outbox.push({ev_const}, action_id, w.bytes.view_of())")
         lines.append("}")

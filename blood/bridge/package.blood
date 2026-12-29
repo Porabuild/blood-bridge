@@ -1,6 +1,6 @@
 Package {
-    name: "blood.bridge"
-    version: "0.1.0"
+    name: "blood_bridge"
+    version: "0.1.1"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.web", source: .Blood }

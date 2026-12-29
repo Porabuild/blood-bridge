@@ -4,7 +4,7 @@
 /// Every string and byte slice is `u32` length-prefixed so arbitrary UTF-8
 /// (including embedded NULs, tabs, newlines, and full Unicode) round-trips
 /// losslessly without sentinel delimiters.
-namespace blood.bridge
+namespace blood_bridge
 
 /// Append-only little-endian binary writer backed by a reusable `Vec<u8>`.
 pub struct BinWriter {

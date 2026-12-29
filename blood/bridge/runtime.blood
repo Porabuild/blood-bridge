@@ -9,7 +9,7 @@
 ///   (`Quad`, `Tri`, `Stroke`, `TextRun`, `ClipRect`, `A11yNode`, `NativeSlot`).
 ///
 /// Completely design-system-agnostic (zero dependency on any specific UI kit).
-namespace blood.bridge
+namespace blood_bridge
 
 /// Queued semantic event pushed from Blood to the host during `step`, `edit`, or `rpc`.
 @derive(Copy)
@@ -223,7 +223,7 @@ priv fn ensure_gpu_window<Msg>(mut host: BridgeHost<Msg>) -> bool needs { ui.Win
     if need_reopen {
         host.close_gpu()
         let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
-        let opened = ui.Window.open(req_w.to_f32(), req_h.to_f32(), "blood.bridge", theme, ui.SurfaceMode.Headless { scale: backing })
+        let opened = ui.Window.open(req_w.to_f32(), req_h.to_f32(), "blood_bridge", theme, ui.SurfaceMode.Headless { scale: backing })
         if !opened.is_open() {
             return false
         }

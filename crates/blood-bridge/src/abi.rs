@@ -147,7 +147,7 @@ pub enum EditOp {
     Commit = 8,
 }
 
-/// OS mouse pointer cursor shape matching `blood.bridge.CURSOR_*`.
+/// OS mouse pointer cursor shape matching `blood_bridge.CURSOR_*`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CursorKind {

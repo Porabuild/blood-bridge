@@ -5,7 +5,7 @@ Schema-driven binary protocol and widget-binding code generator for `blood-bridg
 `blood-bindgen` reads a JSON protocol schema (optionally enriched and verified against
 `blood --json map --sig --docs`) and emits byte-compatible codecs on both sides:
 
-- **Blood** (`.blood` module targeting `blood.bridge.BinReader` / `BinWriter` / `EventOutbox` / `DecodedTree`)
+- **Blood** (`.blood` module targeting `blood_bridge.BinReader` / `BinWriter` / `EventOutbox` / `DecodedTree`)
 - **Rust** (`.rs` module targeting `blood_bridge::{BinReader, BinWriter, BridgeSession, BridgeEvent, WidgetTree, NodeId}`)
 
 Supports both execution modes over the same `blood-bridge` C-ABI:
