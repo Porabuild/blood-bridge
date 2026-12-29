@@ -6,14 +6,18 @@
 //!   explicit `Window::drop_image` / `cx.on_release` cleanup (zero sprite-atlas leaks).
 //! - **Tier 2 (`RenderTier::VectorPod`)**: Native GPU vector painting
 //!   (`Window::paint_quad`, `Window::paint_path`, `text_system().shape_line`,
-//!   `Window::with_content_mask`), window-root overlay escape via
-//!   [`gpui::deferred`] with interactive overlay hit forwarding, and true
-//!   intrinsic Blood sizing via `Window::request_keyed_measured_layout`.
+//!   `Window::with_content_mask`), Windows DirectWrite `wght=500` variable-axis
+//!   parity via in-memory `SegUIVar.ttf` instancing (`App::text_system().add_fonts`),
+//!   window-root overlay escape via [`gpui::deferred`] with interactive overlay
+//!   hit forwarding, and true intrinsic Blood sizing via
+//!   `Window::request_keyed_measured_layout`.
 //! - **`HostVTable` parity**: UTF-16-safe [`gpui::EntityInputHandler`] native
 //!   OS IME, `Window::set_cursor_style`, monotonic `web_time::Instant` +
 //!   `Window::on_next_frame` animation stepping (`Wakeup::Idle` = 0% idle CPU),
 //!   window-level `DispatchPhase::Capture` pointer capture, clipboard sync, and
 //!   host-owned `NativeSlot` mounting.
+
+mod windows_font;
 
 pub use blood_bridge as bridge;
 pub use blood_bridge::{
@@ -21,6 +25,8 @@ pub use blood_bridge::{
     PixelFrame, RenderTier, Wakeup,
 };
 
+#[cfg(target_os = "windows")]
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -337,6 +343,7 @@ impl BloodBridgeView {
     /// Wrap an open [`BridgeSession`] inside a GPUI view.
     #[must_use]
     pub fn new(session: BridgeSession, cx: &mut Context<'_, Self>) -> Self {
+        ensure_blood_fonts_registered(cx);
         let release_sub = cx.on_release(|this: &mut Self, cx: &mut App| {
             if let Some(img) = this.cached_image.take() {
                 cx.drop_image(img, None);
@@ -2116,18 +2123,33 @@ const fn blood_face_is_mono(face: u8) -> bool {
     face == 4 || face == 6
 }
 
+#[derive(Clone, Copy)]
+enum WssOpticalBucket {
+    Small,
+    Text,
+    Display,
+}
+
+const fn blood_windows_optical_bucket(size_pt: f32) -> WssOpticalBucket {
+    if size_pt < 12.0 {
+        WssOpticalBucket::Small
+    } else if size_pt < 20.0 {
+        WssOpticalBucket::Text
+    } else {
+        WssOpticalBucket::Display
+    }
+}
+
 /// Match Blood's Windows DirectWrite optical-size buckets (`win/text_win.c:570-584`) using the
 /// DirectWrite WSS sub-family names exposed by `GetSystemFontCollection` on Windows 11.
 /// On Windows 10 where `Segoe UI Variable *` is absent, GPUI's fallback stack falls back to
 /// `"Segoe UI"` and `"Arial"`.
 #[must_use]
 pub const fn blood_windows_sans_family(size_pt: f32) -> &'static str {
-    if size_pt < 12.0 {
-        "Segoe UI Variable Small"
-    } else if size_pt < 20.0 {
-        "Segoe UI Variable Text"
-    } else {
-        "Segoe UI Variable Display"
+    match blood_windows_optical_bucket(size_pt) {
+        WssOpticalBucket::Small => "Segoe UI Variable Small",
+        WssOpticalBucket::Text => "Segoe UI Variable Text",
+        WssOpticalBucket::Display => "Segoe UI Variable Display",
     }
 }
 
@@ -2194,8 +2216,84 @@ pub const fn blood_gpui_trim_cap_adjust_y(
     }
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct WindowsMediumFontRegistered(bool);
+
+#[cfg(target_os = "windows")]
+impl gpui::Global for WindowsMediumFontRegistered {}
+
+/// DirectWrite WSS sub-family names for the in-memory `wght=500` Medium clone.
+///
+/// Precondition: the returned family name is only registered in GPUI's font
+/// system after [`ensure_blood_fonts_registered`] returns `true`.
+#[must_use]
+pub const fn blood_windows_medium_sans_family(size_pt: f32) -> &'static str {
+    match blood_windows_optical_bucket(size_pt) {
+        WssOpticalBucket::Small => windows_font::WINDOWS_MEDIUM_FAMILY_SMALL,
+        WssOpticalBucket::Text => windows_font::WINDOWS_MEDIUM_FAMILY_TEXT,
+        WssOpticalBucket::Display => windows_font::WINDOWS_MEDIUM_FAMILY_DISPLAY,
+    }
+}
+
+/// Register the in-memory Windows `wght=500` Medium `Segoe UI Variable` clone on
+/// `cx` once per [`App`], enabling exact `FACE_MEDIUM (500)` rendering in
+/// Tier 2 (`VectorPod`) without `unsafe` or redistributed system fonts.
+///
+/// Returns `true` when the Medium clone is registered and ready for use on
+/// Windows, or `false` on non-Windows platforms or if the OS font already
+/// exposes a native `500` instance or could not be loaded.
+pub fn ensure_blood_fonts_registered(cx: &mut App) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(state) = cx.try_global::<WindowsMediumFontRegistered>() {
+            return state.0;
+        }
+        let ok = windows_font::medium_sans_font_bytes().is_some_and(|bytes| {
+            cx.text_system()
+                .add_fonts(vec![Cow::Borrowed(bytes)])
+                .is_ok()
+        });
+        cx.set_global(WindowsMediumFontRegistered(ok));
+        ok
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cx;
+        false
+    }
+}
+
+/// Map a Blood `ui.FACE_*` slot and point size onto a GPUI [`Font`], selecting
+/// the in-memory Windows `wght=500` Medium clone for `FACE_MEDIUM` (`face == 1`)
+/// when [`ensure_blood_fonts_registered`] succeeds.
+#[must_use]
+pub fn blood_font_for_gpui_in_app(
+    base: Font,
+    face: u8,
+    font_size: f32,
+    mono_family: Option<&'static str>,
+    cx: &mut App,
+) -> Font {
+    let mut font = blood_font_for_gpui(base, face, font_size, mono_family);
+    #[cfg(target_os = "windows")]
+    if face == 1 && ensure_blood_fonts_registered(cx) {
+        font.family = blood_windows_medium_sans_family(font_size.max(6.0)).into();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cx;
+    }
+    font
+}
+
 /// Map a Blood `ui.FACE_*` slot and point size onto a GPUI [`Font`] matching Blood's native
 /// DirectWrite / CoreText / FreeType system typography.
+///
+/// Note: on Windows 11, `Segoe UI Variable Text` has no named `500` instance, so
+/// `FACE_MEDIUM` (`face == 1`) snaps to Semibold (`600`) when passed directly to
+/// GPUI's `GetMatchingFonts` lookup. Prefer [`blood_font_for_gpui_in_app`] when
+/// an [`App`] context is available so the in-memory `wght=500` clone is selected.
 #[must_use]
 pub fn blood_font_for_gpui(
     mut font: Font,
@@ -2274,7 +2372,13 @@ fn paint_text_run(
     }
     let size_pt = run.font_size.max(6.0);
     let mono_family = blood_face_is_mono(run.face).then(|| resolve_gpui_mono_family(window));
-    let font = blood_font_for_gpui(window.text_style().font(), run.face, size_pt, mono_family);
+    let font = blood_font_for_gpui_in_app(
+        window.text_style().font(),
+        run.face,
+        size_pt,
+        mono_family,
+        cx,
+    );
     let font_size = px(size_pt);
     let color = srgb_to_hsla([
         f32::from(run.rgba[0]) / 255.0,
@@ -2551,6 +2655,34 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert_eq!(picked, "Consolas");
         let _ = picked;
+    }
+
+    #[test]
+    fn blood_windows_medium_sans_family_matches_optical_buckets() {
+        assert_eq!(
+            blood_windows_medium_sans_family(10.0),
+            windows_font::WINDOWS_MEDIUM_FAMILY_SMALL
+        );
+        assert_eq!(
+            blood_windows_medium_sans_family(11.99),
+            windows_font::WINDOWS_MEDIUM_FAMILY_SMALL
+        );
+        assert_eq!(
+            blood_windows_medium_sans_family(12.0),
+            windows_font::WINDOWS_MEDIUM_FAMILY_TEXT
+        );
+        assert_eq!(
+            blood_windows_medium_sans_family(19.99),
+            windows_font::WINDOWS_MEDIUM_FAMILY_TEXT
+        );
+        assert_eq!(
+            blood_windows_medium_sans_family(20.0),
+            windows_font::WINDOWS_MEDIUM_FAMILY_DISPLAY
+        );
+        assert_eq!(
+            blood_windows_medium_sans_family(30.0),
+            windows_font::WINDOWS_MEDIUM_FAMILY_DISPLAY
+        );
     }
 
     #[test]
