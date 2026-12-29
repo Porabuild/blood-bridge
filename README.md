@@ -1,57 +1,164 @@
-# `blood-bridge` + `blood-bindgen`
+<p align="center">
+  <img src="docs/assets/hero.svg" alt="blood-bridge — single Blood source driving Blood Native, Rune, and GPUI through C-ABI v1, BWT1, and HostVTable" width="100%" />
+</p>
 
-Framework-agnostic Blood-to-native UI and fast-backend FFI runtime, `HostVTable`, dual-tier GPU/POD renderer, and schema-driven binary protocol generator (`BWT1`).
+<p align="center">
+  <strong>Framework-agnostic Blood-to-native UI &amp; fast-backend FFI runtime, dual-tier GPU/POD renderer, and schema codegen.</strong><br/>
+  One <a href="https://github.com/anomalyco/blood">Blood</a> module &bull; Native GPU pixels <em>or</em> POD vectors &bull; Zero runtime deps &bull; macOS, Linux &amp; Windows &bull; Apache-2.0
+</p>
 
-## Packages & Crates (`v0.1.1`)
+<p align="center">
+  <a href="https://github.com/Porabuild/blood-bridge/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Porabuild/blood-bridge/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Porabuild/blood-bridge/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Porabuild/blood-bridge?color=be1835"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-18181b"></a>
+  <img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-be1835">
+  <img alt="Rust 1.101" src="https://img.shields.io/badge/Rust-1.101-18181b">
+  <img alt="Zero runtime deps" src="https://img.shields.io/badge/runtime%20deps-0-16a34a">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-52525b">
+</p>
 
-| Path | Artifact | Runtime / Dependencies |
-| --- | --- | --- |
-| `blood/bridge/` | `blood_bridge` | Blood `0.0.25` (`ui`, `ui.web`) |
-| `crates/blood-bridge/` | `blood-bridge` | Rust 2024 (`1.101`), zero external runtime dependencies |
-| `crates/blood-bridge-rune/` | `blood-bridge-rune` | Rust 2024 (`1.101`), `blood-bridge`, `rune` |
-| `crates/blood-bridge-gpui/` | `blood-bridge-gpui` | Rust 2024 (`1.101`), `blood-bridge`, `gpui = "=0.3.0"` |
-| `tools/blood-bindgen/` | `blood-bindgen` | Python 3.11+, zero external runtime dependencies |
+---
 
-## Contracts
+## Why `blood-bridge`?
 
-- **C-ABI (`BRIDGE_ABI_VERSION = 1`, `--rt-prefix blood_bridge`):** 20 versioned `blood_bridge_*` exports covering lifecycle, input/IME, clipboard, binary RPC, POD frame planes, semantic events, and Tier 1 GPU pixels.
-- **48-word `BridgeHeader`:** Primitive counts, push-based `Wakeup` (`Idle` / `At(deadline_ns)` / `Now`), `CursorKind`, focus & IME cursor rect, intrinsic base-layer bounds, and monotonic frame/pixel sequence counters.
-- **Binary Widget-Tree Envelope (`BWT1`, `OP_COMMIT_TREE = 0x4257_0001`):** Little-endian arena supporting built-in containers (`KIND_STACK`, `KIND_ROW`, `KIND_NATIVE_SLOT`, `KIND_SCROLL`) and schema-generated widget payloads.
+Building the same UI component library, interactive canvas, or high-speed engine separately in Blood, Rune, and GPUI multiplies bugs and maintenance. **`blood-bridge`** keeps **one canonical Blood `ui.App<Msg>` implementation** and embeds it natively inside any host framework over a flat, versioned C-ABI:
 
-## Usage (`v0.1.1`)
+- **Single Source of Truth:** Author layout, motion, keyboard/pointer interaction, focus rings, overlays, and accessibility once in Blood `0.0.25`.
+- **Two First-Class Modes:**
+  - **Mode A (Whole-Module Embed):** Load a compiled Blood `cdylib` directly as a fast backend + UI driver over typed binary RPCs, semantic events, and named `NativeSlot` portals.
+  - **Mode B (Binary Widget Tree `BWT1`):** Compose individual typed widgets from Rust via `blood-bindgen`-generated builders committed into Blood over one length-prefixed little-endian arena.
+- **Dual-Tier Rendering:**
+  - **Tier 1 (`RenderTier::GpuPixels`):** Offscreen Blood GPU surface (`BGRA8` / `RGBA8`) composited in O(1) into Rune `El::pixels` or GPUI `RenderImage`, with overlay portal escape.
+  - **Tier 2 (`RenderTier::VectorPod`):** Flat POD display-list planes (`Quad`, `Tri`, `Stroke`, `TextRun`, `ClipRect`, `A11yNode`, `NativeSlot`) drawn natively by the host renderer.
+- **Full `HostVTable`:** Push-based `Wakeup` (`Idle` = **0% idle CPU**, `At(deadline_ns)`, `Now`), OS cursor sync, UTF-16-safe OS IME preedit/commit, bidirectional clipboard, and intrinsic base-layer sizing.
+- **Zero Bloat:** Both `crates/blood-bridge` (raw `LoadLibraryW` / `dlopen`) and `tools/blood-bindgen` (Python 3.11+ stdlib) ship with **zero external runtime dependencies**.
 
-### Blood (`package.blood`)
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    B["Blood Module\n(ui.App&lt;Msg&gt; cdylib)"] --> ABI["blood_bridge C-ABI v1\n20 exports · 48-word header"]
+    S["schema.json"] --> BG["blood-bindgen\n(Python 3.11+, 0 deps)"]
+    BG -.->|"protocol_gen.blood"| B
+    BG -.->|"protocol_gen.rs"| R["blood-bridge\n(Rust 2024, 0 deps)"]
+    ABI --> R
+    R --> N["Blood Native / WASM"]
+    R --> RN["blood-bridge-rune\nEl::pixels · El::portal"]
+    R --> GP["blood-bridge-gpui\nRenderImage · deferred"]
+```
+
+---
+
+## Packages & Crates (`v0.1.2`)
+
+| Path | Artifact | Runtime / External Deps | Role |
+| --- | --- | --- | --- |
+| [`blood/bridge/`](blood/bridge) | `blood_bridge` | Blood `0.0.25` (`ui`, `ui.web`) | Generic C-ABI host, `BridgeHost`, `BinReader`/`BinWriter`, `BWT1` decoder |
+| [`crates/blood-bridge/`](crates/blood-bridge) | `blood-bridge` | Rust 2024 (`1.101`), **0 deps** | Dynamic loader (`LoadLibraryW` / `dlopen`), `BridgeSession`, `WidgetTree`, `HostVTable` |
+| [`crates/blood-bridge-rune/`](crates/blood-bridge-rune) | `blood-bridge-rune` | Rust 2024 (`1.101`), `blood-bridge`, `rune` | Rune Tier 1/2 adapter with anchored `El::portal` & `WakeKey` |
+| [`crates/blood-bridge-gpui/`](crates/blood-bridge-gpui) | `blood-bridge-gpui` | Rust 2024 (`1.101`), `blood-bridge`, `gpui = "=0.3.0"` | GPUI Tier 1/2 adapter with `gpui::deferred`, UTF-16 IME, Windows Medium font parity |
+| [`tools/blood-bindgen/`](tools/blood-bindgen) | `blood-bindgen` | Python 3.11+, **0 deps** | Schema-to-Blood + Rust binary codec & builder generator (`--check` CI drift gate) |
+| [`examples/counter/`](examples/counter) | `counter_demo` | Blood + Rust | End-to-end runnable Mode A cdylib + Rust FFI host showcase |
+
+---
+
+## Quick Start
+
+### 1. Add Dependencies (`v0.1.2`)
+
+**Blood (`package.blood`):**
 
 ```blood
-Dep { name: "blood_bridge", source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.1.1", path: "blood/bridge" } }
+Dep {
+    name: "blood_bridge"
+    source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.1.2", path: "blood/bridge" }
+    allow_ffi: true
+}
 ```
 
-### Rust (`Cargo.toml`)
+**Rust (`Cargo.toml`):**
 
 ```toml
-blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
-blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
-blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.1" }
+blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.2" }
+blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.2" }
+blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.1.2" }
 ```
 
-### `blood-bindgen` (Python CLI)
+**`blood-bindgen` CLI (Python 3.11+):**
 
 ```sh
-python -m pip install --no-deps "git+https://github.com/Porabuild/blood-bridge.git@v0.1.1#subdirectory=tools/blood-bindgen"
+python -m pip install --no-deps "git+https://github.com/Porabuild/blood-bridge.git@v0.1.2#subdirectory=tools/blood-bindgen"
 blood-bindgen --help
 ```
+
+Prebuilt wheel/sdist archives and `blood_bridge.h` are attached to every [GitHub Release](https://github.com/Porabuild/blood-bridge/releases/latest) with `SHA256SUMS.txt`.
+
+### 2. Run the Included Mode A Counter Example
+
+```sh
+# 1. Verify schema codegen has zero drift
+PYTHONPATH=tools/blood-bindgen python -m blood_bindgen generate \
+  --schema examples/counter/schema.json \
+  --blood-out examples/counter/blood/protocol_gen.blood \
+  --rust-out examples/counter/rust/src/protocol_gen.rs \
+  --check
+
+# 2. Build the Blood cdylib (use .so on Linux, .dylib on macOS, .dll on Windows)
+blood pkg fetch
+blood build counter_demo --emit cdylib --release --rt-prefix blood_bridge -o counter_demo.dll
+
+# 3. Call typed RPCs, decode events, inspect POD planes & NativeSlot from Rust
+COUNTER_BRIDGE_LIB=./counter_demo.dll cargo run -p blood-bridge-counter-example --locked
+```
+
+### 3. Mount Inside Any Rust Host
+
+```rust
+use std::sync::Arc;
+use blood_bridge::{BridgeSession, BridgeTransport, DynamicTransport, RenderTier, Wakeup};
+
+let transport: Arc<dyn BridgeTransport> = Arc::new(DynamicTransport::load("counter_demo.dll")?);
+let mut session = BridgeSession::open(transport, 360.0, 200.0, 1.0, RenderTier::VectorPod, &[])?;
+
+let frame = session.frame();
+println!("quads={}, runs={}, slots={}, wakeup={:?}", frame.quads.len(), frame.runs.len(), frame.slots.len(), session.wakeup());
+```
+
+---
+
+## C-ABI & Wire Contract
+
+| Contract | Summary |
+| --- | --- |
+| **C-ABI (`BRIDGE_ABI_VERSION = 1`)** | 20 `blood_bridge_*` exports: lifecycle (`abi_version`, `create`, `destroy`, `configure`, `resize`), input/IME (`step`, `edit`, `set_preedit`, `clear_preedit`), clipboard (`set_clipboard`, `take_clipboard`), RPC (`dispatch_rpc`), POD planes (`read_quads`, `read_tris`, `read_strokes`, `read_clips`, `read_runs`, `read_text`, `read_names`, `read_a11y`, `read_slots`), events (`drain_events`), Tier 1 pixels (`copy_pixels`). |
+| **48-word `BridgeHeader`** | Primitive counts, push-based `Wakeup` flags & nanosecond deadline, `CursorKind`, focus & IME cursor rect, intrinsic base-layer `(content_w, content_h)`, and monotonic `frame_seq` / `pixel_seq`. |
+| **`BWT1` Envelope (`OP_COMMIT_TREE = 0x4257_0001`)** | Little-endian arena with `TREE_FLAG_FORCE_PROPS`, built-in containers (`KIND_STACK`, `KIND_ROW`, `KIND_NATIVE_SLOT`, `KIND_SCROLL`), and bounds-checked widget payloads. |
+| **Safety** | Process-pinned module handles keep Blood's per-thread exit hooks mapped; `unsafe` is isolated to `crates/blood-bridge/src/dylib.rs`. All Rust decoders reject truncated or malformed frames without panicking. |
+
+---
+
+## Production Showcase
+
+- **[Porabuild/PoraUI](https://github.com/Porabuild/PoraUI)** — Ships **82/82** Blood-canonical native UI components (plus `Text`, `Heading`, `Code`) across Blood, Rune, and GPUI from a single source of truth powered by `blood-bridge` and `blood-bindgen`.
+
+---
 
 ## Verification
 
 ```sh
+python scripts/check_versions.py
 python -m unittest discover -s tools/blood-bindgen/tests -v
-blood pkg fetch && blood load . && blood check && blood lint && blood test --guard blood/bridge
+blood pkg fetch && blood load . && blood check && blood lint && blood test --guard
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked -- --test-threads=2
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo check -p blood-bridge --locked --target wasm32-unknown-unknown --lib
 ```
 
-## License
+## Contributing · Security · License
 
-[Apache-2.0](LICENSE).
+- See [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and [SECURITY.md](SECURITY.md).
+- Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

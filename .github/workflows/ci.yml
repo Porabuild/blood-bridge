@@ -6,6 +6,13 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_release_artifacts:
+        description: Build and upload release wheel, sdist, and C header artifacts
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +23,7 @@ concurrency:
 
 jobs:
   bindgen:
-    name: blood-bindgen (Python 3.13)
+    name: blood-bindgen & guards (Python 3.13)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,16 +32,44 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      - name: Check version parity across manifests, docs, and hero SVG
+        run: python scripts/check_versions.py
       - name: Run blood-bindgen unit and fuzz tests
         run: python -m unittest discover -s tools/blood-bindgen/tests -v
-      - name: Install blood-bindgen package and check CLI
+      - name: Check generated examples/counter codecs
+        env:
+          PYTHONPATH: tools/blood-bindgen
         run: |
-          python -m pip install --disable-pip-version-check --no-deps ./tools/blood-bindgen
+          python -m blood_bindgen generate \
+            --schema examples/counter/schema.json \
+            --blood-out examples/counter/blood/protocol_gen.blood \
+            --rust-out examples/counter/rust/src/protocol_gen.rs \
+            --check
+      - name: Build blood-bindgen wheel/sdist and verify CLI install
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python -m build --outdir "${RUNNER_TEMP}/release-bindgen" ./tools/blood-bindgen
+          python -m pip install --disable-pip-version-check --no-deps "${RUNNER_TEMP}"/release-bindgen/*.whl
           blood-bindgen --help
+      - name: Upload release blood-bindgen artifacts
+        if: inputs.build_release_artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bindgen
+          path: ${{ runner.temp }}/release-bindgen/*
+          if-no-files-found: error
+          retention-days: 7
 
   blood:
-    name: blood_bridge (Blood 0.0.25)
-    runs-on: ubuntu-24.04
+    name: blood_bridge & counter (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux x64, os: ubuntu-24.04, ext: so }
+          - { label: macOS arm64, os: macos-15, ext: dylib }
+          - { label: Windows x64, os: windows-2025, ext: dll }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,60 +77,70 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install verified Blood 0.0.25 compiler
-        run: |
-          python - <<'PY'
-          import os, shutil, tarfile
-          from hashlib import sha256
-          from pathlib import Path
-          from urllib.request import urlopen
-
-          version = "0.0.25"
-          name = f"blood-{version}-linux-x86_64.tar.gz"
-          expected = "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
-          root = Path(os.environ["RUNNER_TEMP"]) / "blood"
-          root.mkdir(exist_ok=True)
-          archive = root / name
-          url = f"https://github.com/anomalyco/blood/releases/download/v{version}/{name}"
-          with urlopen(url, timeout=90) as resp, archive.open("wb") as out:
-              shutil.copyfileobj(resp, out)
-          actual = sha256(archive.read_bytes()).hexdigest()
-          if actual != expected:
-              raise RuntimeError(f"SHA-256 mismatch for {name}: {actual}")
-          tool = root / "compiler"
-          tool.mkdir(exist_ok=True)
-          with tarfile.open(archive) as tf:
-              tf.extractall(tool, filter="data")
-          with Path(os.environ["GITHUB_PATH"]).open("a", encoding="utf-8") as out:
-              print(tool, file=out)
-          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as out:
-              print(f"BLOOD_DB={root / 'db'}", file=out)
-              print(f"BLOOD_PKG_CACHE={root / 'pkgs'}", file=out)
-              print("BLOOD_JOBS=2", file=out)
-              print("BLOOD_THREADS=2", file=out)
-              print("BLOOD_NO_VERDICT_CACHE=1", file=out)
-              print("GIT_TERMINAL_PROMPT=0", file=out)
-          PY
+      - name: Install Rust 1.101.0 for live counter host verification
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
       - name: Install Linux headers, clang-19, and Mesa
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-19 llvm-19 lld-19 libvulkan1 mesa-vulkan-drivers pkg-config \
             libx11-dev libxkbcommon-dev libwayland-dev libssl-dev
-          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
-      - name: Check, lint, and test blood_bridge
+      - name: Install verified Blood 0.0.25 compiler
+        run: python scripts/ci/setup_blood.py --with-wgpu
+      - name: Check, lint, test, build counter_demo cdylib, and run live Rust host (Unix)
+        if: runner.os != 'Windows'
         run: |
           blood --version
           blood pkg fetch
           blood load .
           blood check
-          python -c 'import json, subprocess; out = subprocess.check_output(["blood", "--json", "lint", "blood/bridge"], text=True); d = json.loads(out); assert d["count"] == 0, out; print("ok: 0 blood lint findings")'
+          python -c 'import json, subprocess; out = subprocess.check_output(["blood", "--json", "lint", "blood/bridge", "examples/counter/blood"], text=True); d = json.loads(out); assert d["count"] == 0, out; print("ok: 0 blood lint findings")'
           blood test --guard blood/bridge
+          blood test --guard examples/counter/blood
+          mkdir -p "${RUNNER_TEMP}/release-header"
+          blood build counter_demo --emit cdylib --release \
+            --emit-header "${RUNNER_TEMP}/release-header/blood_bridge.h" \
+            --rt-prefix blood_bridge \
+            -o "${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}"
+          COUNTER_BRIDGE_LIB="${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}" \
+            cargo run -p blood-bridge-counter-example --locked
+      - name: Check, lint, test, build counter_demo cdylib, and run live Rust host (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call scripts\ci\msvc.cmd || exit /b 1
+          blood --version || exit /b 1
+          blood pkg fetch || exit /b 1
+          blood load . || exit /b 1
+          blood check || exit /b 1
+          python -c "import json, subprocess; out = subprocess.check_output(['blood', '--json', 'lint', 'blood/bridge', 'examples/counter/blood'], text=True); d = json.loads(out); assert d['count'] == 0, out; print('ok: 0 blood lint findings')" || exit /b 1
+          blood test --guard blood/bridge || exit /b 1
+          blood test --guard examples/counter/blood || exit /b 1
+          blood build counter_demo --emit cdylib --release --rt-prefix blood_bridge -o "%RUNNER_TEMP%\counter_demo.dll" || exit /b 1
+          set "COUNTER_BRIDGE_LIB=%RUNNER_TEMP%\counter_demo.dll"
+          cargo run -p blood-bridge-counter-example --locked || exit /b 1
+      - name: Upload C header release artifact
+        if: inputs.build_release_artifacts && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-header
+          path: ${{ runner.temp }}/release-header/blood_bridge.h
+          if-no-files-found: error
+          retention-days: 7
 
   rust:
-    name: Rust workspace (1.101.0)
-    runs-on: ubuntu-24.04
+    name: Rust workspace (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux x64, os: ubuntu-24.04 }
+          - { label: macOS arm64, os: macos-15 }
+          - { label: Windows x64, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
@@ -105,6 +150,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Linux Rune and GPUI system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -116,14 +162,20 @@ jobs:
         with:
           toolchain: "1.101.0"
           components: rustfmt, clippy
+          targets: ${{ runner.os == 'Linux' && 'wasm32-unknown-unknown' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: blood-bridge-linux
-      - name: Format, clippy, test, and doc
+          shared-key: blood-bridge-${{ runner.os }}
+      - name: Check formatting (Linux)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy, test, and doc
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
-          cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked -- --test-threads=2
           cargo doc --workspace --no-deps --locked
+      - name: Check wasm32-unknown-unknown compatibility (Linux)
+        if: runner.os == 'Linux'
+        run: cargo check -p blood-bridge --locked --target wasm32-unknown-unknown --lib

@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose an improvement to the bridge ABI, adapters, or blood-bindgen
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use case
+      description: What are you building with blood-bridge and what is missing or hard?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Note whether this affects the C-ABI, BWT1 wire format, HostVTable, or only one adapter.
+    validations:
+      required: true

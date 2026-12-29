@@ -1,0 +1,17 @@
+[package]
+name = "blood-bridge-counter-example"
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+blood-bridge = { path = "../../../crates/blood-bridge" }
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

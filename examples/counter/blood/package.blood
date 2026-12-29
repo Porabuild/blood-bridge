@@ -1,0 +1,12 @@
+Package {
+    name: "counter_demo"
+    version: "0.1.2"
+    ffi: Ffi {
+        symbols: ["blood_bridge_*"]
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood }
+        Dep { name: "blood_bridge" }
+    ]
+}
