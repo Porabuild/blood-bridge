@@ -709,6 +709,17 @@ impl Quad {
         self.kind == QUAD_KIND_GRADIENT
     }
 
+    /// True for pure-black alpha shade ramps (e.g. `ColorArea` vertical shade overlays)
+    /// painted atop bright opaque content, where dark-ground alpha compensation would
+    /// over-darken the ramp.
+    #[must_use]
+    pub fn is_pure_black_gradient(&self) -> bool {
+        self.is_gradient()
+            && self.fill_premul[..3].iter().all(|&c| c <= 1e-5)
+            && self.border_premul[..3].iter().all(|&c| c <= 1e-5)
+            && (self.fill_premul[3] > 1e-5 || self.border_premul[3] > 1e-5)
+    }
+
     #[must_use]
     pub fn gradient_stops_linear(&self) -> Option<([f32; 4], [f32; 4], bool)> {
         if !self.is_gradient() {
@@ -741,9 +752,10 @@ impl Quad {
         if !self.is_gradient() {
             return None;
         }
+        let eff_dark = dark_ground && !self.is_pure_black_gradient();
         let (start, end) = match_transparent_gradient_stop(
-            linear_premul_to_srgb_blend(self.fill_premul, dark_ground),
-            linear_premul_to_srgb_blend(self.border_premul, dark_ground),
+            linear_premul_to_srgb_blend(self.fill_premul, eff_dark),
+            linear_premul_to_srgb_blend(self.border_premul, eff_dark),
         );
         Some((start, end, self.shadow[0] > 0.5))
     }
@@ -756,9 +768,10 @@ impl Quad {
         if !self.is_gradient() {
             return None;
         }
+        let eff_dark = dark_ground && !self.is_pure_black_gradient();
         let (start, end) = match_transparent_gradient_stop(
-            linear_premul_to_rune_srgb_blend(self.fill_premul, dark_ground),
-            linear_premul_to_rune_srgb_blend(self.border_premul, dark_ground),
+            linear_premul_to_rune_srgb_blend(self.fill_premul, eff_dark),
+            linear_premul_to_rune_srgb_blend(self.border_premul, eff_dark),
         );
         Some((start, end, self.shadow[0] > 0.5))
     }
@@ -1273,5 +1286,76 @@ mod tests {
         };
         assert!(round.is_round_cap());
         assert_eq!(round.draw_band(), 3);
+    }
+
+    #[test]
+    fn dark_pure_black_gradient_matches_light_without_regressing_shadows_or_scrims() {
+        // ColorArea vertical black shade overlay: pure RGB=0 with alpha ramp painted over
+        // bright HSV saturation plane must match Light behavior in Dark mode.
+        let shade = Quad {
+            rect: [400.0, 500.0, 200.0, 200.0],
+            clip: [0.0; 4],
+            radii: [0.0; 4],
+            border_w: 0.0,
+            fill_premul: [0.0, 0.0, 0.0, 0.2],
+            border_premul: [0.0, 0.0, 0.0, 0.8],
+            shadow: [1.0, 0.0],
+            flags: 0,
+            kind: QUAD_KIND_GRADIENT,
+        };
+        assert!(shade.is_pure_black_gradient());
+        assert_eq!(
+            shade.gradient_stops_srgb_blended(true),
+            shade.gradient_stops_srgb_blended(false)
+        );
+        assert_eq!(
+            shade.gradient_stops_rune_blended(true),
+            shade.gradient_stops_rune_blended(false)
+        );
+        // Verify mid-stop isn't over-darkened toward dark_ground alpha.
+        let (start, end, vertical) = shade.gradient_stops_srgb_blended(true).unwrap();
+        assert!(vertical);
+        assert!(
+            start[3] < 0.20,
+            "expected light-ground compensated top alpha, got {}",
+            start[3]
+        );
+        assert!(
+            end[3] < 0.65,
+            "expected light-ground compensated bottom alpha, got {}",
+            end[3]
+        );
+
+        // Dark ScrollShadow uses non-zero Obsidian background RGB (~0.018 linear), so it keeps
+        // dark_ground = true.
+        let bg = [0.018_f32, 0.018_f32, 0.020_f32];
+        let a = 0.56_f32;
+        let dark_scroll = Quad {
+            fill_premul: [0.0; 4],
+            border_premul: [bg[0] * a, bg[1] * a, bg[2] * a, a],
+            ..shade
+        };
+        assert!(!dark_scroll.is_pure_black_gradient());
+        let expected_dark_stop = linear_premul_to_srgb_blend(dark_scroll.border_premul, true);
+        let (_, ds_end, _) = dark_scroll.gradient_stops_srgb_blended(true).unwrap();
+        assert_eq!(ds_end, expected_dark_stop);
+        assert_ne!(
+            dark_scroll.gradient_stops_srgb_blended(true),
+            dark_scroll.gradient_stops_srgb_blended(false)
+        );
+
+        // Dark modal scrim is QUAD_KIND_RECT, never classified as a gradient.
+        let scrim = Quad {
+            fill_premul: [0.0, 0.0, 0.0, 0.78],
+            border_premul: [0.0; 4],
+            shadow: [0.0; 2],
+            kind: QUAD_KIND_RECT,
+            ..shade
+        };
+        assert!(!scrim.is_pure_black_gradient());
+        assert_ne!(
+            scrim.fill_srgb_blended(true),
+            scrim.fill_srgb_blended(false)
+        );
     }
 }

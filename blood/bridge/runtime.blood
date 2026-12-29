@@ -1009,8 +1009,32 @@ priv fn reproject_surface<Msg>(mut s: ui.web.Surface<Msg>) {
     }
 }
 
-/// Re-layout and re-paint `s.win` using proportional `PodText` metrics (replacing
-/// `ui.web.Surface`'s fixed-width `ui.OutlineText` pass) and re-project controls & slots.
+/// Measure single-line UTF-8 text using `PodText` proportional metrics so `View.measure_text`
+/// resolves real DirectWrite-calibrated widths instead of falling back to `ui.OutlineText` /
+/// fixed-table approximations during Tier 2 POD relayout.
+priv fn pod_measure_bytes(text: [u8], size_pt: f32, face_packed: u32) -> f32 {
+    if !(size_pt > 0.0) || text.len() == 0u64 { return 0.0 }
+    let face = (face_packed & 0xFFu32).to_u8()
+    let w: f32 = 0.0
+    for i in 0..text.len() {
+        w = w + pod_scalar_advance(text, i, text.len(), face, size_pt, 0.0)
+    }
+    std.f32.max(w, 0.0)
+}
+
+priv const POD_MEASURE_HANDLE: u64 = 0xFFFFFFFFFFFF0001u64
+priv const POD_MEASURE_FONTSET_REV: u64 = 0xFFFFFFFFFFFF0001u64
+
+layer PodMeasureTextHost: ui.engine.MeasureTextHost {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
+        let _ = handle
+        pod_measure_bytes(text, size_pt, face)
+    }
+}
+
+/// Re-layout and re-paint `s.win` using proportional `PodText` metrics (both for
+/// `View.measure_text` and glyph run layout, replacing `ui.web.Surface`'s fixed-width
+/// `ui.OutlineText` pass) and re-project controls & slots.
 @inline
 priv fn relayout_pod<A, Msg: std.Clone + std.Storable>(
     mut s: ui.web.Surface<Msg>,
@@ -1018,7 +1042,30 @@ priv fn relayout_pod<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
 ) {
     s.win.invalidate()
-    let _ = s.win.step_with(app, mut s.shell, PodText {}, draw)
+    let pod_host = ui.engine.HostText {
+        handle: POD_MEASURE_HANDLE
+        fontset_rev: POD_MEASURE_FONTSET_REV
+        fallback_adv: 7.8
+    }
+    provide { PodMeasureTextHost } {
+        ui.prepare_host_measure(mut s.win, pod_host)
+        let ctx = ui.step_begin(mut s.win, mut s.shell)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            let drawn = false
+            let pass: u8 = 0u8
+            ui.swap_draw_target(mut s.win)
+            defer { if !drawn { ui.step_abort_draw(mut s.win, ctx.kind) } }
+            loop {
+                draw(app, mut s.win.draft)
+                if !ui.finish_or_retry_measure_draw(mut s.win.draft, pass) { break }
+                pass = pass + 1u8
+            }
+            ui.swap_draw_target(mut s.win)
+            drawn = true
+            ui.step_end_draw(mut s.win, ctx.kind)
+        }
+        let _ = ui.step_finish(mut s.win, mut s.shell, PodText {}, ctx)
+    }
     reproject_surface(mut s)
 }
 
