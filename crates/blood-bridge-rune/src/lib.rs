@@ -27,9 +27,9 @@ use std::time::Duration;
 use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
 use blood_bridge::{ClipRect, Quad, TextRun, keys, linear_premul_to_rune_srgb_blend};
 use rune::{
-    Align, ClipboardContent, Color, Cursor, Drag, El, Family, Key, KeyEvent, LineCap, Mods,
-    OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, TextEdit, TextStyle, Tx, WakeKey,
-    WheelEvent, canvas, el, text, text_input,
+    Align, ClipboardContent, Color, Cursor, Drag, El, Family, Key, KeyEvent, LineCap,
+    LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, TextEdit,
+    TextStyle, Tx, WakeKey, WheelEvent, canvas, el, text, text_input,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -1391,22 +1391,45 @@ fn build_vector_layers(frame: &Frame, key: &str, overlay: bool, band: u8) -> Vec
 
 /// `TextRun.align` bit 2 (`UI_RUN_TRIM_CAP` in Blood `ui`): vertically center on cap height.
 const RUN_TRIM_CAP: u8 = 0x04;
-/// Blood's Windows DirectWrite default sans (`Segoe UI Variable Text`) natural line ratio:
+/// Blood's Windows DirectWrite default sans (`Segoe UI Variable Text`) vertical metrics
+/// divided by `unitsPerEm` (`2048`). Identical for `Segoe UI`.
+const BLOOD_SANS_ASCENT_RATIO: f32 = 2210.0 / 2048.0;
+const BLOOD_SANS_DESCENT_RATIO: f32 = 514.0 / 2048.0;
+const BLOOD_SANS_CAP_RATIO: f32 = 1434.0 / 2048.0;
 /// `(ascent 2210 + descent 514) / upm 2048`.
 const BLOOD_SANS_LINE_RATIO: f32 = 2724.0 / 2048.0;
-/// Blood's Windows DirectWrite default mono (`Cascadia Mono`) natural line ratio:
+/// Blood's Windows DirectWrite default mono (`Cascadia Mono`) vertical metrics
+/// divided by `unitsPerEm` (`2048`). Note `1900 - 480 == 1420 == capHeight`.
+const BLOOD_MONO_ASCENT_RATIO: f32 = 1900.0 / 2048.0;
+const BLOOD_MONO_DESCENT_RATIO: f32 = 480.0 / 2048.0;
+const BLOOD_MONO_CAP_RATIO: f32 = 1420.0 / 2048.0;
 /// `(ascent 1900 + descent 480) / upm 2048`.
 const BLOOD_MONO_LINE_RATIO: f32 = 2380.0 / 2048.0;
-/// Difference between Blood's `RUN_TRIM_CAP` baseline `(h + cap)/2` and normal `(h + asc - desc)/2`
-/// for `Segoe UI Variable Text`: `(1434 - (2210 - 514)) / (2 * 2048)`.
-const BLOOD_SANS_CAP_TRIM_OFFSET: f32 = -262.0 / 4096.0;
 
 #[must_use]
 const fn blood_face_is_mono(face: u8) -> bool {
     face == 4 || face == 6
 }
 
-/// Match Blood's `slot_opsz_bucket` (`win/text_win.c:570-584`) for `Segoe UI Variable`:
+/// Exact `(ascent, descent, cap_height)` in logical pixels for Blood's Windows default face.
+#[must_use]
+pub const fn blood_face_metrics_px(face: u8, size_pt: f32) -> (f32, f32, f32) {
+    if blood_face_is_mono(face) {
+        (
+            size_pt * BLOOD_MONO_ASCENT_RATIO,
+            size_pt * BLOOD_MONO_DESCENT_RATIO,
+            size_pt * BLOOD_MONO_CAP_RATIO,
+        )
+    } else {
+        (
+            size_pt * BLOOD_SANS_ASCENT_RATIO,
+            size_pt * BLOOD_SANS_DESCENT_RATIO,
+            size_pt * BLOOD_SANS_CAP_RATIO,
+        )
+    }
+}
+
+/// Match Blood's `slot_opsz_bucket` (`win/text_win.c:645-650`) for `Segoe UI Variable`:
 /// `< 12 pt` -> `8.0` (Small), `12 ..< 20 pt` -> `10.5` (Text), `>= 20 pt` -> `36.0` (Display).
 #[must_use]
 pub const fn blood_optical_size_pt(size_pt: f32) -> f32 {
@@ -1428,13 +1451,49 @@ const fn blood_natural_line_height(face: u8, size_pt: f32) -> f32 {
     }
 }
 
+/// Difference between Blood's `RUN_TRIM_CAP` baseline `(h + cap)/2` and normal
+/// `(h + asc - desc)/2` in logical pixels. Zero for `Cascadia Mono` (`1900 - 480 == 1420`).
 #[must_use]
-const fn blood_cap_trim_offset_y(face: u8, size_pt: f32) -> f32 {
-    if blood_face_is_mono(face) {
-        0.0
+pub const fn blood_cap_trim_offset_y(face: u8, size_pt: f32) -> f32 {
+    let (asc, desc, cap) = blood_face_metrics_px(face, size_pt);
+    (cap - (asc - desc)) * 0.5
+}
+
+/// Exact single-line baseline Y matching Blood's `emit_line` (`win/text_win.c:1857-1861`).
+#[must_use]
+pub const fn blood_single_line_baseline_y(
+    rect_y: f32,
+    rect_h: f32,
+    face: u8,
+    size_pt: f32,
+    is_trim_cap: bool,
+) -> f32 {
+    let (asc, desc, _) = blood_face_metrics_px(face, size_pt);
+    let base = rect_y + (rect_h + asc - desc) * 0.5;
+    if is_trim_cap {
+        base + blood_cap_trim_offset_y(face, size_pt)
     } else {
-        size_pt * BLOOD_SANS_CAP_TRIM_OFFSET
+        base
     }
+}
+
+/// Exact top Y for a single-line Rune `text()` using [`LineHeightMode::FontMetrics`].
+///
+/// With `LineHeightMode::FontMetrics`, Rune sets `half_leading == 0` and places the baseline at
+/// `top_y + ascent.round()`, avoiding the `-1 px` shift caused by `half_leading.floor()` when an
+/// explicit `Absolute` line height is slightly smaller than `ascent.round() + descent.round()`
+/// (`rune-text/src/engine/spans.rs:379-386`).
+#[must_use]
+pub fn blood_single_line_top_y(
+    rect_y: f32,
+    rect_h: f32,
+    face: u8,
+    size_pt: f32,
+    is_trim_cap: bool,
+) -> f32 {
+    let (asc, _, _) = blood_face_metrics_px(face, size_pt);
+    let baseline = blood_single_line_baseline_y(rect_y, rect_h, face, size_pt, is_trim_cap);
+    baseline.round() - asc.round()
 }
 
 /// Map a Blood `ui.FACE_*` slot and point size into a Rune [`TextStyle`] matching Blood's native
@@ -1497,27 +1556,69 @@ fn paint_text_run(prefix: &str, index: usize, r: &TextRun, text_buf: &str) -> Op
     let is_trim_cap = (r.align & RUN_TRIM_CAP) != 0;
     let is_multiline = (!is_trim_cap && r.rect[3] > size * 2.2) || content.contains('\n');
     let x = r.rect[0] + r.shift[0];
-    let mut y = r.rect[1] + r.shift[1];
-    if !is_multiline && is_trim_cap {
-        y += blood_cap_trim_offset_y(r.face, size);
-    }
-    let (local_x, local_y) = if r.has_clip() {
-        (x - r.clip[0], y - r.clip[1])
+    let y = r.rect[1] + r.shift[1];
+    let node = if is_multiline {
+        let (local_x, local_y) = if r.has_clip() {
+            (x - r.clip[0], y - r.clip[1])
+        } else {
+            (x, y)
+        };
+        let label = text(content)
+            .w_full()
+            .font(style)
+            .color(col)
+            .align(align)
+            .wrap();
+        el().key(format!("{prefix}-run-{index}"))
+            .size(r.rect[2], r.rect[3])
+            .absolute(local_x, local_y)
+            .a11y_hidden()
+            .child(label)
     } else {
-        (x, y)
+        #[cfg(target_os = "windows")]
+        {
+            let top_y = blood_single_line_top_y(y, r.rect[3], r.face, size, is_trim_cap);
+            let (local_x, local_y) = if r.has_clip() {
+                (x - r.clip[0], top_y - r.clip[1])
+            } else {
+                (x, top_y)
+            };
+            text(content)
+                .key(format!("{prefix}-run-{index}"))
+                .w(r.rect[2])
+                .absolute(local_x, local_y)
+                .font(style)
+                .line_height_mode(LineHeightMode::FontMetrics)
+                .color(col)
+                .align(align)
+                .a11y_hidden()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let adj_y = if is_trim_cap {
+                y + blood_cap_trim_offset_y(r.face, size)
+            } else {
+                y
+            };
+            let (local_x, local_y) = if r.has_clip() {
+                (x - r.clip[0], adj_y - r.clip[1])
+            } else {
+                (x, adj_y)
+            };
+            let label = text(content)
+                .w_full()
+                .font(style)
+                .line_height_mode(LineHeightMode::FontMetrics)
+                .color(col)
+                .align(align);
+            el().key(format!("{prefix}-run-{index}"))
+                .size(r.rect[2], r.rect[3])
+                .absolute(local_x, local_y)
+                .center_y()
+                .a11y_hidden()
+                .child(label)
+        }
     };
-    let mut label = text(content).w_full().font(style).color(col).align(align);
-    let mut container = el()
-        .key(format!("{prefix}-run-{index}"))
-        .size(r.rect[2], r.rect[3])
-        .absolute(local_x, local_y)
-        .a11y_hidden();
-    if is_multiline {
-        label = label.wrap();
-    } else {
-        container = container.center_y();
-    }
-    let node = container.child(label);
     if r.has_clip() {
         Some(wrap_clipped(
             format!("{prefix}-run-clip-{index}"),
@@ -1800,6 +1901,55 @@ mod tests {
     }
 
     #[test]
+    fn single_line_baseline_matches_blood_for_normal_trim_cap_sans_and_mono() {
+        // Exact match across small (10/11), text (12..18), and display (20..30) sizes,
+        // both normal and RUN_TRIM_CAP, sans (faces 0..3,5) and mono (faces 4,6).
+        for face in [0u8, 1, 2, 3, 4, 5, 6] {
+            for size in [
+                10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 30.0,
+            ] {
+                let (asc, desc, cap) = blood_face_metrics_px(face, size);
+                for rect_y in [0.0f32, 16.0, 452.0] {
+                    for rect_h in [16.0f32, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0] {
+                        for is_trim_cap in [false, true] {
+                            let expected_base = if is_trim_cap {
+                                rect_y + (rect_h + cap) * 0.5
+                            } else {
+                                rect_y + (rect_h + asc - desc) * 0.5
+                            };
+                            let got_base = blood_single_line_baseline_y(
+                                rect_y,
+                                rect_h,
+                                face,
+                                size,
+                                is_trim_cap,
+                            );
+                            assert!(
+                                (got_base - expected_base).abs() < 1e-4,
+                                "face={face} size={size} h={rect_h} trim={is_trim_cap}: got {got_base}, expected {expected_base}"
+                            );
+                            let top_y =
+                                blood_single_line_top_y(rect_y, rect_h, face, size, is_trim_cap);
+                            let rune_base = top_y + asc.round();
+                            assert_eq!(
+                                rune_base.round(),
+                                expected_base.round(),
+                                "face={face} size={size} y={rect_y} h={rect_h} trim={is_trim_cap}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Cascadia Mono has ascent - descent == capHeight (1900 - 480 == 1420), so trim offset is 0.
+        assert_eq!(blood_cap_trim_offset_y(4, 13.0), 0.0);
+        assert_eq!(blood_cap_trim_offset_y(6, 14.0), 0.0);
+        // Segoe UI Variable Text at 14pt shifts RUN_TRIM_CAP upward by (1434 - 1696) / 4096 * 14.
+        let sans_shift_14 = blood_cap_trim_offset_y(1, 14.0);
+        assert!((sans_shift_14 - (-262.0 / 4096.0 * 14.0)).abs() < 1e-5);
+    }
+
+    #[test]
     fn rune_interactive_view_queues_events_and_wheel_preserves_sign() {
         struct AppState {
             surf: RuneBridgeSurface,
@@ -1879,5 +2029,106 @@ mod tests {
         assert_eq!(drained[0].action_id, 1001);
         assert_eq!(drained[0].payload_str(), Some("increment"));
         assert!(rt.state.surf.drain_events().is_empty());
+    }
+
+    #[test]
+    fn rune_overlay_target_portal_renders_and_hits_on_frame_1() {
+        struct AppState {
+            surf: RuneBridgeSurface,
+        }
+        let mock = MockTransport::new();
+        mock.set_quads(vec![
+            Quad {
+                rect: [0.0, 0.0, 80.0, 30.0],
+                clip: [0.0; 4],
+                radii: [4.0; 4],
+                border_w: 0.0,
+                fill_premul: [0.2, 0.2, 0.8, 1.0],
+                border_premul: [0.0; 4],
+                shadow: [0.0; 2],
+                flags: 0,
+                kind: 0,
+            },
+            // Overlay extends below the clipped parent (parent height = 50, overlay y = 80..120).
+            Quad {
+                rect: [10.0, 80.0, 120.0, 40.0],
+                clip: [0.0; 4],
+                radii: [8.0; 4],
+                border_w: 1.0,
+                fill_premul: [0.95, 0.95, 0.95, 1.0],
+                border_premul: [0.7, 0.7, 0.7, 1.0],
+                shadow: [0.0; 2],
+                flags: blood_bridge::abi::QUAD_OVERLAY,
+                kind: 0,
+            },
+        ]);
+        let session = BridgeSession::open(
+            Arc::clone(&mock) as Arc<dyn BridgeTransport>,
+            400.0,
+            300.0,
+            1.0,
+            RenderTier::VectorPod,
+            &[],
+        )
+        .unwrap();
+        let state = AppState {
+            surf: RuneBridgeSurface::new(session, 1)
+                .with_overlay_target(OverlayTarget::new("root-overlay"))
+                .with_intrinsic_measure(true),
+        };
+        fn view(s: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
+            el().key("root")
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("clipped-host")
+                        .size(100.0, 50.0)
+                        .absolute(20.0, 40.0)
+                        .clip_rounded(0.0)
+                        .child(s.surf.view_interactive(
+                            "blood-surf",
+                            |st: &mut AppState| &mut st.surf,
+                            |_| None,
+                        )),
+                )
+                .child(
+                    el().key("root-overlay")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .overlay_target(OverlayTarget::new("root-overlay")),
+                )
+        }
+        let mut rt = rune::Runtime::new(state, view, (400.0, 300.0), rune::Env::new(true, 1.0));
+        // Frame 1 only: verify portal resolves cleanly with zero warnings and exact window coords
+        // immediately (before any second frame).
+        rt.frame(0.0);
+        assert!(
+            rt.portal_warnings().is_empty(),
+            "unexpected portal warnings: {:?}",
+            rt.portal_warnings()
+        );
+        // Surface origin is (20, 40) with MockTransport content size (320, 180) -> center (180, 130).
+        assert_eq!(rt.find("blood-surf"), Some((180.0, 130.0)));
+        // Overlay layer matches surface origin (20, 40) with frame size (400, 300) -> center (220, 190).
+        assert_eq!(rt.find("blood-surf-overlay-layer"), Some((220.0, 190.0)));
+        // Overlay quad is blood-local (10, 80, 120, 40) -> window (30..150, 120..160) -> center (90, 140),
+        // completely outside clipped-host (20..120, 40..90).
+        assert_eq!(rt.find("blood-surf-ov-hit-1"), Some((90.0, 140.0)));
+        rt.pointer_down(90.0, 140.0);
+        rt.pointer_up(90.0, 140.0);
+        rt.frame(0.05);
+        let steps = mock.recorded_steps();
+        let down = steps
+            .iter()
+            .find(|&&(k, _, _, _)| k == blood_bridge::HostEventKind::Down as u32)
+            .copied()
+            .expect("expected portaled overlay PointerDown on frame 1");
+        let got_x = down.2 as f32 / 16.0;
+        let got_y = down.3 as f32 / 16.0;
+        assert!(
+            (got_x - 70.0).abs() <= 1.0 && (got_y - 100.0).abs() <= 1.0,
+            "expected Blood-local (70, 100) on frame 1, got ({got_x}, {got_y}), steps={steps:?}"
+        );
     }
 }

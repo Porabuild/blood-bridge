@@ -1559,6 +1559,38 @@ fn resolve_gpui_mono_family(window: &Window) -> &'static str {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn with_font_feature(features: FontFeatures, tag: &str, value: u32) -> FontFeatures {
+    let existing = features.tag_value_list();
+    if existing.iter().any(|(t, _)| t == tag) {
+        return features;
+    }
+    let mut out = Vec::with_capacity(existing.len() + 1);
+    out.extend(existing.iter().cloned());
+    out.push((tag.to_owned(), value));
+    FontFeatures(Arc::new(out))
+}
+
+/// Compute the vertical offset applied to `RUN_TRIM_CAP` single-line text in GPUI.
+///
+/// `gpui-0.3.0`'s `paint_line` places the baseline at
+/// `(line_height + shaped.ascent - shaped.descent) * 0.5`, where DirectWrite supplies positive
+/// `ascent = line_metrics.baseline` and positive `descent = height - baseline` (matching Blood's
+/// normal baseline at `win/text_win.c:1857`). Adding this offset yields Blood's `RUN_TRIM_CAP`
+/// baseline `(line_height + cap_height) * 0.5` (`win/text_win.c:1861`).
+#[must_use]
+pub const fn blood_gpui_trim_cap_adjust_y(
+    cap_height: f32,
+    shaped_ascent: f32,
+    shaped_descent: f32,
+) -> f32 {
+    if cap_height > 0.0 {
+        (cap_height - (shaped_ascent - shaped_descent)) * 0.5
+    } else {
+        0.0
+    }
+}
+
 /// Map a Blood `ui.FACE_*` slot and point size onto a GPUI [`Font`] matching Blood's native
 /// DirectWrite / CoreText / FreeType system typography.
 #[must_use]
@@ -1599,6 +1631,10 @@ pub fn blood_font_for_gpui(
         #[cfg(target_os = "windows")]
         {
             font.family = blood_windows_sans_family(size_pt).into();
+            // `gpui_platform_windows` calls `IDWriteTextLayout::SetTypography` with only
+            // `liga=1, clig=1, calt=1`, which silently disables OpenType `kern` in DirectWrite
+            // unless `kern=1` is explicitly present.
+            font.features = with_font_feature(font.features, "kern", 1);
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1734,8 +1770,12 @@ fn paint_text_run(
                 None,
             );
             let line_height = px(run.rect[3].max(1.0));
-            let y_adjust = if is_trim_cap && f32::from(cap_height) > 0.0 {
-                (cap_height - (shaped.ascent - shaped.descent)) * 0.5
+            let y_adjust = if is_trim_cap {
+                px(blood_gpui_trim_cap_adjust_y(
+                    f32::from(cap_height),
+                    f32::from(shaped.ascent),
+                    f32::from(shaped.descent),
+                ))
             } else {
                 px(0.0)
             };
@@ -1908,6 +1948,74 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert_eq!(picked, "Consolas");
         let _ = picked;
+    }
+
+    #[test]
+    fn gpui_windows_sans_enables_kerning_and_trim_cap_baseline_matches_blood() {
+        let base = gpui::font(".SystemUIFont");
+        #[cfg(target_os = "windows")]
+        {
+            for face in [0u8, 1, 2, 3, 5] {
+                for size in [10.0f32, 14.0, 24.0] {
+                    let f = blood_font_for_gpui(base.clone(), face, size, None);
+                    assert!(
+                        f.features
+                            .tag_value_list()
+                            .iter()
+                            .any(|(tag, val)| tag == "kern" && *val == 1),
+                        "expected kern=1 on Windows sans face={face} size={size}"
+                    );
+                }
+            }
+            // Existing caller features are preserved alongside `kern=1`.
+            let mut with_feat = base.clone();
+            with_feat.features = FontFeatures(Arc::new(vec![("ss01".to_owned(), 1)]));
+            let merged = blood_font_for_gpui(with_feat, 2, 24.0, None);
+            assert_eq!(
+                merged.features.tag_value_list(),
+                &[("ss01".to_owned(), 1), ("kern".to_owned(), 1)]
+            );
+            // Mono does not receive `kern=1`.
+            let mono = blood_font_for_gpui(base.clone(), 4, 13.0, Some("Cascadia Mono"));
+            assert!(mono.features.tag_value_list().is_empty());
+        }
+        let _ = base;
+
+        // Verify exact match to Blood's `win/text_win.c:1857-1861` baseline for both
+        // Segoe UI Variable Text (sans) and Cascadia Mono across small/text/display sizes.
+        let metrics = [
+            // (ascent/upm, descent/upm, cap/upm)
+            (2210.0f32 / 2048.0, 514.0 / 2048.0, 1434.0 / 2048.0),
+            (1900.0f32 / 2048.0, 480.0 / 2048.0, 1420.0 / 2048.0),
+        ];
+        for (asc_r, desc_r, cap_r) in metrics {
+            for size in [10.0f32, 11.0, 12.0, 14.0, 16.0, 20.0, 24.0, 30.0] {
+                let asc = size * asc_r;
+                let desc = size * desc_r;
+                let cap = size * cap_r;
+                for h in [16.0f32, 20.0, 28.0, 36.0] {
+                    let normal_base = (h + asc - desc) * 0.5;
+                    let adjust = blood_gpui_trim_cap_adjust_y(cap, asc, desc);
+                    let trim_base = normal_base + adjust;
+                    let expected_trim = (h + cap) * 0.5;
+                    assert!(
+                        (trim_base - expected_trim).abs() < 1e-4,
+                        "size={size} h={h}: got {trim_base}, expected {expected_trim}"
+                    );
+                }
+            }
+        }
+        // Cascadia Mono has ascent - descent == capHeight, so trim adjustment is zero.
+        assert_eq!(
+            blood_gpui_trim_cap_adjust_y(
+                13.0 * 1420.0 / 2048.0,
+                13.0 * 1900.0 / 2048.0,
+                13.0 * 480.0 / 2048.0
+            ),
+            0.0
+        );
+        // Zero/missing cap height leaves baseline untouched.
+        assert_eq!(blood_gpui_trim_cap_adjust_y(0.0, 15.1, 3.5), 0.0);
     }
 
     #[test]
