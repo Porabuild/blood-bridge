@@ -24,6 +24,8 @@
 //! Relative paths start at the crate's `Cargo.toml`. Environment variables:
 //!
 //! - `BLOOD`: the Blood compiler, instead of `blood` on `PATH`.
+//! - `BLOOD_DB`: read by Blood itself. If it is set, it must be the store of the module's
+//!   workspace.
 //! - `BLOOD_BINDGEN`: a `blood-bindgen` program, instead of building the one that belongs to
 //!   this crate's version.
 
@@ -349,9 +351,11 @@ fn generator(cargo: &CargoEnv) -> Result<PathBuf, Error> {
     if changed || !exe.exists() {
         // A failed build must not leave an older generator behind.
         let _ = fs::remove_file(&exe);
+        // `BLOOD_DB` names the store of the user's workspace, not of this one.
         run(blood()
             .args(["build", "bindgen_cli.main", "-o"])
             .arg(&exe)
+            .env_remove("BLOOD_DB")
             .current_dir(&root))?;
     }
     Ok(exe)

@@ -93,6 +93,8 @@ jobs:
             cargo run -p blood-bridge-counter-example --locked
           cargo run -p blood-bridge-counter-example --features live --locked
           git diff --exit-code
+          # BLOOD_DB is this repository's store; the new project gets its own.
+          unset BLOOD_DB
           "${RUNNER_TEMP}/bindgen/blood-bindgen" init "${RUNNER_TEMP}/my_app" --git-url "https://github.com/${GITHUB_REPOSITORY}.git" --git-rev "${HEAD_SHA}"
           cd "${RUNNER_TEMP}/my_app"
           cargo run
@@ -123,6 +125,7 @@ jobs:
           set "COUNTER_BRIDGE_LIB="
           cargo run -p blood-bridge-counter-example --features live --locked || exit /b 1
           git diff --exit-code || exit /b 1
+          set "BLOOD_DB="
           "%RUNNER_TEMP%\bindgen\blood-bindgen.exe" init "%RUNNER_TEMP%\my_app" --git-url "https://github.com/%GITHUB_REPOSITORY%.git" --git-rev "%HEAD_SHA%" || exit /b 1
           cd /d "%RUNNER_TEMP%\my_app" || exit /b 1
           cargo run || exit /b 1
