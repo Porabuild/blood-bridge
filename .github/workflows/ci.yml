@@ -71,7 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: blood-bridge-live-${{ runner.os }}
-      - name: Install verified Blood 0.0.25 compiler
+      - name: Install verified Blood 0.0.28 compiler
         run: python scripts/ci/setup_blood.py --with-wgpu
       - name: Check, lint, test, verify generated code, and run live Rust host (Unix)
         if: runner.os != 'Windows'

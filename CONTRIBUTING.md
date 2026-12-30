@@ -11,7 +11,7 @@ Thank you for helping improve `blood-bridge` and `blood-bindgen`.
 
 ## Prerequisites
 
-- **Blood** `0.0.25` (with Xcode Command Line Tools on macOS, Visual Studio Build Tools + LLVM on Windows, or `clang-19`/`lld-19`/`wgpu-native 29.0.1.1` on Linux)
+- **Blood** `0.0.28` (with Xcode Command Line Tools on macOS, Visual Studio Build Tools + LLVM on Windows, or `clang-19`/`lld-19`/`wgpu-native 29.0.1.1` on Linux)
 - **Rust** `1.101.0` with `rustfmt` and `clippy` (pinned in `rust-toolchain.toml`)
 - **Python** `3.11+` (only for the release and CI scripts in `scripts/`)
 

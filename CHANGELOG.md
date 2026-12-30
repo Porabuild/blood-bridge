@@ -8,6 +8,7 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The workspace, `blood-bindgen`, and `blood-bridge-build` now target **Blood `0.0.28`** (declaring `blood_bridge`'s direct `ui.authority` and `ui.tokens` dependencies).
 - `examples/counter` answers `QueryState` with the current event count instead of the last frame's, and refuses a malformed `QueryState` request. It opens with full motion instead of reduced.
 - **Breaking:** `blood-bindgen` is now written in Blood (`blood/bindgen`) and no longer needs Python. Options are unchanged. Generated code needs `blood-bridge` 0.2 and also has `SCHEMA_FINGERPRINT`, `load`, and methods for background RPCs. Schema names that cannot work in Blood or Rust are refused. `blood-bindgen generate` exits `2` (was `1`) on invalid input.
 - **Breaking:** the C-ABI is version 2, so rebuild modules together with their host. Hand-written exports need changes; `--exports-out` writes them for you:
@@ -22,6 +23,7 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Blood `0.0.28` smooth discrete mouse-wheel scrolling and trackpad gesture phase/momentum forwarding across `blood_bridge`, `blood-bridge` (`keys::WHEEL_*`, `keys::pack_wheel_mods`), `blood-bridge-gpui`, and `blood-bridge-rune`.
 - `blood-bindgen generate --exports-out` writes all `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs, and a `provide` list for host services such as files and network ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
 - `blood-bindgen init` creates a project with a Blood module and a Rust host that runs with `cargo run`.
 - `blood-bridge-build`: a `build.rs` helper that regenerates bindings and builds the Blood module. `cargo run -p blood-bridge-counter-example --features live` uses it.
@@ -43,6 +45,8 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Tier 2 POD `TextRun` font sizes now use `TextRun.size_pt()` (matching Blood `0.0.26`+'s `1/64 pt` `size_milli`) instead of dividing by `16.0` (which inflated font sizes 4×).
+- Pointer-only `on_input_masked` controls no longer hold `Tab` at the end of a view (`tab_plan` checks `ui.engine.member_wants_input` masked to `ui.InputMask.of(.Key)`).
 - RPC replies over 64 KB were lost after the operation had already run.
 - Events over the outbox limit disappeared without a trace. The limits are higher, and the host can read the count.
 - A checked switch was announced as disabled, and other accessibility states were mixed up, because Rust read the wrong bits.
