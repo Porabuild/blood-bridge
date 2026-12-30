@@ -1,6 +1,6 @@
 Package {
     name: "bindgen_cli"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bindgen_cli.main"
     deps: [
         Dep { name: "blood_bindgen" }
