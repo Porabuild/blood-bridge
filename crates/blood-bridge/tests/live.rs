@@ -369,17 +369,34 @@ fn gpu_frames_have_the_exact_scale_and_agree_with_the_layout() {
             ((200.0 * scale).round(), (100.0 * scale).round()),
             "at {scale}x"
         );
-        // The button is where the layout says: light just inside its edges, dark just outside.
+        // Uncovered pixels clear to transparent (0) on macOS Metal and to the Light-theme
+        // surface color (236) on Windows D3D12 / Linux wgpu (Blood 0.0.26+ #5253), while the
+        // Light-theme button interior is pure white (255).
+        let background = brightness(&px, scale, [190.0, 90.0, 4.0, 4.0]);
+        assert!(
+            background <= 1.0 || (background - 236.0).abs() <= 2.0,
+            "unexpected uncovered background {background} at {scale}x"
+        );
         let [x, y, w, h] = frame.quads[0].rect;
         let mid = y + h / 2.0 - 1.0;
-        for (at, light) in [
+        for (at, inside) in [
             ([x + 2.0, mid, 2.0, 2.0], true),
             ([x + w - 4.0, mid, 2.0, 2.0], true),
             ([x + w + 2.0, mid, 2.0, 2.0], false),
             ([x + w / 2.0, y + h + 2.0, 2.0, 2.0], false),
         ] {
             let mean = brightness(&px, scale, at);
-            assert_eq!(mean > 128.0, light, "{mean} at {at:?}, {scale}x");
+            if inside {
+                assert!(
+                    mean >= 250.0 && mean > background + 12.0,
+                    "expected white button fill inside {at:?} at {scale}x, got {mean} (bg {background})"
+                );
+            } else {
+                assert!(
+                    (mean - background).abs() <= 2.0,
+                    "expected uncovered background {background} outside {at:?} at {scale}x, got {mean}"
+                );
+            }
         }
     }
 }
