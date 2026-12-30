@@ -53,7 +53,7 @@ flowchart LR
 
 ---
 
-## Packages & Crates (`v0.2.0`)
+## Packages & Crates (`v0.2.1`)
 
 | Path | Artifact | Runtime / External Deps | Role |
 | --- | --- | --- | --- |
@@ -79,14 +79,14 @@ cargo run
 
 That is a complete project: a Blood module, its schema, and a Rust host whose `build.rs` regenerates the bindings and builds the module. To add blood-bridge to an existing project instead:
 
-### 1. Add Dependencies (`v0.2.0`)
+### 1. Add Dependencies (`v0.2.1`)
 
 **Blood (`package.blood`):**
 
 ```blood
 Dep {
     name: "blood_bridge"
-    source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.2.0", path: "blood/bridge" }
+    source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.2.1", path: "blood/bridge" }
     allow_ffi: true
 }
 ```
@@ -94,12 +94,12 @@ Dep {
 **Rust (`Cargo.toml`):**
 
 ```toml
-blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
-blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
-blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
+blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.1" }
+blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.1" }
+blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.1" }
 
 [build-dependencies]
-blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
+blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.1" }
 ```
 
 **`blood-bindgen` generator:** download the binary for your platform from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest), or pin it as a Blood dependency ([setup](blood/bindgen/README.md#use-it-from-a-blood-workspace)):
@@ -107,7 +107,7 @@ blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", ta
 ```blood
 Dep {
     name: "blood_bindgen"
-    source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.2.0", path: "blood/bindgen" }
+    source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.2.1", path: "blood/bindgen" }
     caps: [.Fs, .Process, .Stdio]
 }
 ```

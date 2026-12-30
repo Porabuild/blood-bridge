@@ -480,3 +480,36 @@ test "notched wheel scroll in full motion sets FLAG_SCROLLED, animates, settles,
     let past_end = host.step_pod(mut app, now + 2_000_000u64, ui.engine.EV_SCROLL, ui.engine.WHEEL_NOTCH, 0, -640, draw_long_list, on_tap)
     assert (past_end.flags & FLAG_SCROLLED) == 0u32
 }
+
+@derive(Copy)
+priv struct MeasureSpringApp {}
+
+priv fn draw_measure_spring(_app: MeasureSpringApp, mut v: ui.View<DemoMsg>) {
+    let w = std.f32.ceil(v.measure_text("iiiiii 1,250", ui.Font.body()))
+    let g = v.spring("gutter", w, motion.REFLOW)
+    v.col("root", ui.Box { w: .Fixed(g + 40.0), h: .Fixed(64.0) }) { mut v =>
+        v.text("lbl", "iiiiii 1,250", ui.StyleId.none())
+    }
+}
+
+priv fn on_measure_spring(mut _app: MeasureSpringApp, move _msg: DemoMsg, move cmds: ui.Cmds<DemoMsg>) -> ui.Cmds<DemoMsg> {
+    move cmds
+}
+
+test "measure_text-driven spring settles cleanly in step_pod" {
+    // 1. Tier 2 POD mode (step_gpu and step_gpu_split live in bindgen_fixture/exports_tests.blood, which has ffi cap)
+    let pod = BridgeHost.open<DemoMsg>(320.0, 200.0, 1.0, false)
+    let app = MeasureSpringApp {}
+    let now = 0u64
+    let pod_settled = false
+    for _ in 0u32..60 {
+        now += 20_000_000u64
+        let hdr = pod.step_pod(mut app, now, if now == 20_000_000u64 { 0u32 } else { ui.engine.EV_TICK }, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+        if (hdr.flags & FLAG_BUSY) == 0u32 {
+            pod_settled = true
+            break
+        }
+    }
+    pod.close_pod()
+    assert pod_settled
+}

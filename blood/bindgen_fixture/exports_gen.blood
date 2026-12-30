@@ -43,9 +43,15 @@ priv fn bridge_step(mut s: FixtureSession, now_ns: u64, kind: u32, mods: u32, a:
 /// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.
 priv fn bridge_edit(mut s: FixtureSession, id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
     let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())
-    let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, draw_fixture, { mut m, move msg, move cmds =>
-        on_fixture(mut m, mut outbox, move msg, move cmds)
-    })
+    let ok = if s.host.last_draw_gpu {
+        s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, draw_fixture_gpu, { mut m, move msg, move cmds =>
+            on_fixture(mut m, mut outbox, move msg, move cmds)
+        })
+    } else {
+        s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, draw_fixture, { mut m, move msg, move cmds =>
+            on_fixture(mut m, mut outbox, move msg, move cmds)
+        })
+    }
     s.host.outbox = move outbox
     ok
 }

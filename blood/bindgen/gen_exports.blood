@@ -95,13 +95,27 @@ priv fn push_step(mut out: Vec<str>, m: ModuleDef) {
     out.push("")
 }
 
+priv fn push_edit_call(mut out: Vec<str>, pad: str, draw: str, m: ModuleDef) {
+    out.push("${pad}s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, $draw, { mut m, move msg, move cmds =>")
+    out.push("${pad}    ${m.update}(mut m, mut outbox, move msg, move cmds)")
+    out.push("${pad}})")
+}
+
 priv fn push_edit(mut out: Vec<str>, m: ModuleDef) {
     out.push("/// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.")
     out.push("priv fn $EDIT_FN(mut s: ${m.session}, $EDIT_PARAMS) -> bool {")
     out.push("    let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())")
-    out.push("    let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, ${m.draw}, { mut m, move msg, move cmds =>")
-    out.push("        ${m.update}(mut m, mut outbox, move msg, move cmds)")
-    out.push("    })")
+    if m.draw_gpu is .Some(gpu) {
+        out.push("    let ok = if s.host.last_draw_gpu {")
+        push_edit_call(mut out, "        ", gpu, m)
+        out.push("    } else {")
+        push_edit_call(mut out, "        ", m.draw, m)
+        out.push("    }")
+    } else {
+        out.push("    let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, ${m.draw}, { mut m, move msg, move cmds =>")
+        out.push("        ${m.update}(mut m, mut outbox, move msg, move cmds)")
+        out.push("    })")
+    }
     out.push("    s.host.outbox = move outbox")
     out.push("    ok")
     out.push("}")

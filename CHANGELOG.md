@@ -4,6 +4,15 @@ All notable changes to `blood-bridge` and `blood-bindgen` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.1] - 2026-12-30
+
+### Fixed
+
+- `blood_bridge`: `BridgeHost.step_pod`, `step_gpu`, and `step_gpu_split` now route events and step using a single font-measurement host per tier instead of calling `ui.web.Surface.step_with` (`HostText.headless()` / `ui.OutlineText`) before re-laying out with `PodMeasureTextHost` or `sh.host_text()`. This eliminates `TextMeasureCache` handle thrashing, duplicate per-frame `draw` passes, idle-tick GPU readbacks, and infinite `View.measure_text`-driven spring oscillation (for example, chart gutter springs on Linux/macOS/Windows).
+- `blood_bridge`: `step_gpu_split` now measures `draw_pod` in a dedicated scene sharing the GPU window's font host with GPU encoding deferred, leaving `host.surface.win` pinned to `draw_gpu` without clobbering state or alternating text caches.
+- `blood_bridge`: `build_header` now derives focus revision, selection/caret, `FLAG_HAS_FOCUS_VALUE`, and `FLAG_MODAL` directly from the active tier's scene (preserving native click caret repositioning on already-focused single-line fields).
+- `blood_bindgen`: `--exports-out` now routes `bridge_edit` through `draw_gpu` when a GPU window is active for split-view modules, keeping field IDs aligned with `host.surface.win`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Changed

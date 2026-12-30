@@ -195,3 +195,157 @@ test "handlers and hooks reach the services listed in module.provide" {
     assert peek(h, { s => s.model.clocks }) == 63
     assert blood_bridge_destroy(h)
 }
+
+@derive(Copy)
+priv struct MeasureSpringApp {
+    wide: bool = false
+}
+
+priv fn draw_measure_spring(app: MeasureSpringApp, mut v: ui.View<FixtureMsg>) {
+    let text = if app.wide { "MMMMMM 999,250" } else { "iiiiii 1,250" }
+    let w = std.f32.ceil(v.measure_text(text, ui.Font.body()))
+    let g = v.spring("gutter", w, motion.REFLOW)
+    let box_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(220u8, 220u8, 220u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(g + 40.0), h: .Fixed(64.0), style: box_bg }) { mut v =>
+            v.text("lbl", text, ui.StyleId.none())
+        }
+    }
+}
+
+priv fn draw_measure_spring_gpu(app: MeasureSpringApp, mut v: ui.View<FixtureMsg>) {
+    let bg_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(242u8, 242u8, 242u8, 1.0)) })
+    v.stack("bg", ui.Box { w: .Fill, h: .Fill, style: bg_style }) { mut v =>
+        draw_measure_spring(app, mut v)
+    }
+}
+
+priv fn on_measure_spring(mut _app: MeasureSpringApp, move _msg: FixtureMsg, move cmds: ui.Cmds<FixtureMsg>) -> ui.Cmds<FixtureMsg> {
+    move cmds
+}
+
+test "measure_text-driven spring settles cleanly in step_gpu and step_gpu_split" {
+    let app = MeasureSpringApp {}
+
+    // 1. Tier 1 GPU mode (`step_gpu`)
+    let gpu = blood_bridge.BridgeHost.open<FixtureMsg>(320.0, 200.0, 1.0, false)
+    gpu.configure(false, 1.0, blood_bridge.TIER_GPU_PIXELS)
+    let gpu_settled = false
+    let settled_hdr = blood_bridge.BridgeHeader {}
+    let now = 0u64
+    provide { ui.WindowHost } {
+        for _ in 0u32..60 {
+            now += 20_000_000u64
+            let hdr = gpu.step_gpu(mut app, now, if now == 20_000_000u64 { 0u32 } else { ui.engine.EV_TICK }, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+            settled_hdr = hdr
+            if (hdr.flags & blood_bridge.FLAG_BUSY) == 0u32 {
+                gpu_settled = true
+                break
+            }
+        }
+        assert gpu_settled
+        // Retarget via text change to force a real multi-frame spring convergence.
+        app.wide = true
+        gpu.invalidate()
+        let gpu_retarget_settled = false
+        for _ in 0u32..60 {
+            now += 20_000_000u64
+            let hdr = gpu.step_gpu(mut app, now, ui.engine.EV_TICK, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+            settled_hdr = hdr
+            if (hdr.flags & blood_bridge.FLAG_BUSY) == 0u32 {
+                gpu_retarget_settled = true
+                break
+            }
+        }
+        assert gpu_retarget_settled
+        if (settled_hdr.flags & blood_bridge.FLAG_GPU_PIXELS_READY) != 0u32 {
+            let idle_hdr = gpu.step_gpu(mut app, now + 20_000_000u64, ui.engine.EV_TICK, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+            assert idle_hdr.pixel_seq == settled_hdr.pixel_seq
+            assert (idle_hdr.flags & blood_bridge.FLAG_BUSY) == 0u32
+        }
+        gpu.close()
+    }
+
+    // 2. Tier 1 GPU split mode (`step_gpu_split`)
+    app.wide = false
+    let split = blood_bridge.BridgeHost.open<FixtureMsg>(320.0, 200.0, 1.0, false)
+    split.configure(false, 1.0, blood_bridge.TIER_GPU_PIXELS)
+    let split_settled = false
+    let split_hdr = blood_bridge.BridgeHeader {}
+    now = 0u64
+    provide { ui.WindowHost } {
+        for _ in 0u32..60 {
+            now += 20_000_000u64
+            let hdr = split.step_gpu_split(mut app, now, if now == 20_000_000u64 { 0u32 } else { ui.engine.EV_TICK }, 0u32, 0, 0, draw_measure_spring, draw_measure_spring_gpu, on_measure_spring)
+            split_hdr = hdr
+            if (hdr.flags & blood_bridge.FLAG_BUSY) == 0u32 {
+                split_settled = true
+                break
+            }
+        }
+        assert split_settled
+        if (split_hdr.flags & blood_bridge.FLAG_GPU_PIXELS_READY) != 0u32 {
+            let idle_hdr = split.step_gpu_split(mut app, now + 20_000_000u64, ui.engine.EV_TICK, 0u32, 0, 0, draw_measure_spring, draw_measure_spring_gpu, on_measure_spring)
+            assert idle_hdr.pixel_seq == split_hdr.pixel_seq
+            assert (idle_hdr.flags & blood_bridge.FLAG_BUSY) == 0u32
+        }
+        split.close()
+    }
+    assert split_hdr.content_w > 60.0 && split_hdr.content_w < 200.0
+    assert (split_hdr.content_h - 64.0).abs() < 1.0
+}
+
+test "FLAG_IME_CANCEL propagates once in Tier 1 GPU mode" {
+    let app = MeasureSpringApp {}
+    let gpu = blood_bridge.BridgeHost.open<FixtureMsg>(320.0, 200.0, 1.0, true)
+    gpu.configure(false, 1.0, blood_bridge.TIER_GPU_PIXELS)
+    provide { ui.WindowHost } {
+        let first = gpu.step_gpu(mut app, 1_000_000u64, 0u32, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+        assert (first.flags & blood_bridge.FLAG_QUIT) == 0u32
+        gpu.surface.win.eph.cancel_ime = true
+        gpu.invalidate()
+        let cancelled = gpu.step_gpu(mut app, 2_000_000u64, ui.engine.EV_TICK, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+        assert (cancelled.flags & blood_bridge.FLAG_IME_CANCEL) != 0u32
+        let after = gpu.step_gpu(mut app, 3_000_000u64, ui.engine.EV_TICK, 0u32, 0, 0, draw_measure_spring, on_measure_spring)
+        assert (after.flags & blood_bridge.FLAG_IME_CANCEL) == 0u32
+        gpu.close()
+    }
+}
+
+test "split-view bridge_edit keeps draw_gpu field IDs after configure switches to POD before stepping" {
+    let h = blood_bridge_create(320.0, 240.0, 1.0, blood_bridge.TIER_GPU_PIXELS, payload(false, 1))
+    let hdr = [0u32; 48]
+    let rep = [0u8; 256]
+    let w = blood_bridge.BinWriter.new()
+    w.write_u32(1u32)
+    let _ = blood_bridge_dispatch_rpc(h, 1_000_000u64, OP_FORM, w.bytes, mut rep, mut hdr)
+    let _ = blood_bridge_step(h, 2_000_000u64, 0u32, 0u32, 0, 0, mut hdr)
+    // Find the text field ID emitted by draw_fixture_gpu.
+    let n_a11y = hdr[7].to_u64()
+    let af = Vec.filled<f32>(n_a11y * blood_bridge.A11Y_STRIDE_F32, 0.0)
+    let au = Vec.filled<u32>(n_a11y * blood_bridge.A11Y_STRIDE_U32, 0u32)
+    let _ = blood_bridge_read_a11y(h, mut af, mut au)
+    let field_id = for i in 0u64..n_a11y {
+        let uo = i * blood_bridge.A11Y_STRIDE_U32
+        if au[uo + 4u64] == ui.engine.Role.TextField.raw().to_u32() {
+            break au[uo + 6u64].to_u64() | (au[uo + 7u64].to_u64() << 32u64)
+        }
+    } else {
+        0u64
+    }
+    assert field_id != 0u64
+    // Focus the field so `hdr[24..26]` reports its exact `focus_rev` (`basis`).
+    let _ = blood_bridge_step(
+        h, 2_500_000u64, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS,
+        (field_id & 0xFFFFFFFFu64).to_u32().to_i32(),
+        (field_id >> 32u64).to_u32().to_i32(),
+        mut hdr,
+    )
+    // Switch to POD without stepping yet; edit must still match the live draw_gpu scene.
+    let none: [u8; 0] = []
+    assert blood_bridge_configure(h, 0u32, 1.0, blood_bridge.TIER_VECTOR_POD, none)
+    let inserted = std.bytes.of_str("Updated")
+    let basis = hdr[24].to_u64() | (hdr[25].to_u64() << 32u64)
+    assert blood_bridge_edit(h, field_id, 3_000_000u64, basis, ui.web.EDIT_TYPE, 0u32, 0u32, inserted, mut hdr) == 1u32
+    assert blood_bridge_destroy(h)
+}
