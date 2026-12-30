@@ -62,8 +62,9 @@ def main() -> int:
     version, errors = cv.check_versions()
     if errors:
         raise SystemExit("Version check failed:\n" + "\n".join(errors))
-    ref_name = os.environ.get("GITHUB_REF_NAME", f"v{version}")
-    if ref_name != f"v{version}":
+    # A run started by hand is on a branch: it stages the files without publishing them.
+    ref_name = os.environ.get("GITHUB_REF_NAME", "")
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and ref_name != f"v{version}":
         raise SystemExit(f"Tag {ref_name!r} does not match manifest version v{version}")
 
     dist = args.dist.resolve()
@@ -80,6 +81,10 @@ def main() -> int:
     unexpected = sorted(found - expected)
     if unexpected:
         raise SystemExit(f"Unexpected release artifacts in {dist}: {unexpected}")
+
+    header = (dist / "blood_bridge.h").read_text(encoding="utf-8")
+    if "blood_bridge_run_background" not in header:
+        raise SystemExit("blood_bridge.h lacks the exports for background calls")
 
     for name in ("LICENSE", "NOTICE"):
         shutil.copyfile(ROOT / name, dist / name)

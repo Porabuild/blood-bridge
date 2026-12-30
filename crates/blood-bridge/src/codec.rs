@@ -222,7 +222,8 @@ impl<'a> BinReader<'a> {
         if len > self.remaining() {
             return None;
         }
-        let mut out = Vec::with_capacity(len);
+        // `len` counts items, not bytes: large items must not reserve far more than was sent.
+        let mut out = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
             out.push(f(self)?);
         }

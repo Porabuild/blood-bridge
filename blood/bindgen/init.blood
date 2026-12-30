@@ -158,14 +158,13 @@ priv const MAIN_RS: str = r#"//! The Rust side: load the Blood module, call it, 
 mod protocol_gen;
 
 use std::error::Error;
-use std::sync::Arc;
 
-use blood_bridge::{BridgeSession, DynamicTransport, RenderTier};
+use blood_bridge::{BridgeSession, RenderTier};
 use protocol_gen::{AddRequest, ModuleEvent, RpcClient};
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Built by build.rs. To ship the program, copy the library next to it and load that.
-    let module = Arc::new(DynamicTransport::load(env!("@ENV@"))?);
+    let module = protocol_gen::load(env!("@ENV@"))?;
     let mut session = BridgeSession::open(module, 360.0, 200.0, 1.0, RenderTier::VectorPod, &[])?;
 
     let reply = RpcClient::new(&mut session).add(&AddRequest { amount: 5 })?;

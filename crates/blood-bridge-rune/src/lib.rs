@@ -25,11 +25,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use blood_bridge::abi::{STROKE_ARC, STROKE_QUAD};
-use blood_bridge::{ClipRect, Quad, TextRun, keys, linear_premul_to_rune_srgb_blend};
+use blood_bridge::{
+    A11yAction, A11yNode, A11yRole, ClipRect, Quad, TextRun, keys, linear_premul_to_rune_srgb_blend,
+};
+use rune::a11y::Action;
 use rune::{
-    Align, ClipboardContent, Color, Cursor, Drag, El, Family, Key, KeyEvent, LineCap,
-    LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerEvent, Shape, Side, Spring,
-    TextEdit, TextStyle, Transition, Tx, WakeKey, WheelEvent, canvas, el, text, text_input,
+    A11yTextAction, Align, ClipboardContent, Color, Cursor, Drag, El, Family, Ime, Key, KeyEvent,
+    LineCap, LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerButton, PointerEvent,
+    Shape, Side, Spring, TextEdit, TextStyle, Transition, Tx, WakeKey, WheelEvent, canvas, el,
+    text, text_input,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -128,6 +132,18 @@ pub fn apply_wakeup_to_tx(tx: &mut Tx, wake_key: WakeKey, now_ns: u64, wakeup: W
 
 /// Stateful Rune surface controller managing a [`BridgeSession`], live Tier 1
 /// [`rune::Pixels`], cached [`Arc<Frame>`], and push-based [`WakeKey`].
+///
+/// Blood's animations and timers wake the app's `poll` hook. Step Blood there, or they stand still:
+///
+/// ```no_run
+/// # use blood_bridge_rune::{BloodInput, RuneBridgeSurface};
+/// # use rune::Tx;
+/// # struct MyApp { surface: RuneBridgeSurface }
+/// fn poll(app: &mut MyApp, _now: f64, tx: &mut Tx) -> bool {
+///     let now_ns = (tx.clock() * 1e9) as u64;
+///     app.surface.dispatch_input(now_ns, &BloodInput::Tick, Some(tx)).is_ok()
+/// }
+/// ```
 pub struct RuneBridgeSurface {
     session: BridgeSession,
     pixels: Pixels,
@@ -135,9 +151,12 @@ pub struct RuneBridgeSurface {
     wake_key: WakeKey,
     overlay_target: Option<OverlayTarget>,
     use_intrinsic_measure: bool,
-    clipboard_mirror: Option<String>,
     last_now_ns: u64,
     pending_events: Vec<BridgeEvent>,
+    focused: bool,
+    /// Where the pointer was last, because Rune reports a move to every element under it.
+    pointer_at: Option<(f32, f32)>,
+    input_method: bool,
 }
 
 impl RuneBridgeSurface {
@@ -151,9 +170,11 @@ impl RuneBridgeSurface {
             wake_key: WakeKey::new(wake_key_id),
             overlay_target: None,
             use_intrinsic_measure: false,
-            clipboard_mirror: None,
             last_now_ns: 1_000_000,
             pending_events: Vec::new(),
+            focused: false,
+            pointer_at: None,
+            input_method: false,
         };
         this.sync_pixels_handle();
         this
@@ -173,6 +194,19 @@ impl RuneBridgeSurface {
     #[must_use]
     pub fn with_intrinsic_measure(mut self, enabled: bool) -> Self {
         self.use_intrinsic_measure = enabled;
+        self
+    }
+
+    /// Turn the OS input method on while a Blood text field has the keyboard: dead keys, CJK,
+    /// the emoji picker, and dictation. Rune then sends the text to `App::on_ime` instead of
+    /// the keyboard handler, so the app must pass it on with [`Self::handle_ime`]:
+    ///
+    /// ```ignore
+    /// app.on_ime(|state, event, tx| state.surface.handle_ime(event, tx))
+    /// ```
+    #[must_use]
+    pub fn with_input_method(mut self, enabled: bool) -> Self {
+        self.input_method = enabled;
         self
     }
 
@@ -222,11 +256,6 @@ impl RuneBridgeSurface {
         self.session.wakeup()
     }
 
-    #[must_use]
-    pub fn last_clipboard_write(&self) -> Option<&str> {
-        self.clipboard_mirror.as_deref()
-    }
-
     /// Drain all queued [`BridgeEvent`]s captured from [`Self::view_interactive`] /
     /// [`attach_bridge_input`] handlers plus any unread events still buffered in Blood's outbox.
     pub fn drain_events(&mut self) -> Vec<BridgeEvent> {
@@ -243,34 +272,95 @@ impl RuneBridgeSurface {
     }
 
     fn dispatch_interactive_input(&mut self, now_ns: u64, input: &BloodInput, tx: &mut Tx) {
-        if let Ok(events) = self.dispatch_input(now_ns, input, Some(tx)) {
-            self.queue_interactive_events(events, tx);
-        }
+        let events = self.dispatch_input(now_ns, input, Some(tx));
+        self.queue_interactive_events(events.unwrap_or_default(), tx);
     }
 
-    fn handle_interactive_pointer(
+    /// The pointer left one part of the surface. End hover unless it is over another part.
+    fn pointer_left(&mut self, key: &str, tx: &mut Tx) {
+        // Popups lie on layers over the whole surface, whose empty parts are not it.
+        let empty = tx.hovered().and_then(|h| h.strip_prefix(key));
+        if tx.is_hovered(key) && !matches!(empty, Some(OVERLAY_SLOTS_KEY | OVERLAY_LAYER_KEY)) {
+            return;
+        }
+        self.pointer_at = None;
+        self.dispatch_interactive_input(clock_ns(tx), &BloodInput::POINTER_AWAY, tx);
+    }
+
+    fn focus_changed(&mut self, focused: bool, tx: &mut Tx) {
+        self.focused = focused;
+        // The user moved here with a key, or the host handed the focus back, such as when its menu
+        // closes. Then the control that had it keeps it. Only a key arrives at a time; a runtime
+        // that gets its keys without one goes by the focus, which Tab clears on its way out.
+        let by_key = tx.input_time().is_some() || self.session.header().focus_id == 0;
+        let input = match focused {
+            true if by_key && tx.focus_visible() => BloodInput::FocusByTab {
+                reverse: tx.mods().shift,
+            },
+            true => BloodInput::Focus,
+            false => BloodInput::Blur,
+        };
+        self.dispatch_interactive_input(clock_ns(tx), &input, tx);
+    }
+
+    /// Paste `text` into what has the keyboard.
+    fn paste(&mut self, text: &str, tx: &mut Tx) {
+        let _ = self.session.set_clipboard(text);
+        let (code, mods) = (u32::from(b'v'), keys::MOD_SUPER);
+        self.dispatch_interactive_input(clock_ns(tx), &BloodInput::Key { code, mods }, tx);
+    }
+
+    /// Give Blood a key. Returns whether the host must not use it too.
+    fn take_key<S: 'static>(
         &mut self,
-        now_ns: u64,
-        ev: &PointerEvent,
-        mods: u32,
-        is_down: Option<bool>,
+        ev: &KeyEvent,
         tx: &mut Tx,
-    ) {
-        if let Ok(events) = self.handle_pointer(now_ns, ev, mods, is_down, Some(tx)) {
-            self.queue_interactive_events(events, tx);
+        get_surface: impl Fn(&mut S) -> &mut Self + 'static,
+    ) -> bool {
+        // Rune also brings the keys of the host's controls inside the surface.
+        if !self.focused || self.session.is_lost() {
+            return false;
+        }
+        if is_rune_paste_shortcut(ev) {
+            tx.read_clipboard(move |s: &mut S, content: &ClipboardContent, tx: &mut Tx| {
+                get_surface(s).paste(content.text(), tx);
+            });
+            return true;
+        }
+        let has_modal = self.session.header().has_modal();
+        // Leave global OS Command-Q/W chords to the host unless Blood has an active modal/focus.
+        if rune_key_events_to_blood(ev).is_empty()
+            || (matches!(ev.key, Key::Command('q' | 'w')) && !has_modal)
+        {
+            return false;
+        }
+        let events = self.handle_key(clock_ns(tx), ev, Some(tx));
+        self.queue_interactive_events(events.unwrap_or_default(), tx);
+        let header = self.session.header();
+        !header.tab_left() && (header.has_modal() || !is_host_chord(ev))
+    }
+
+    /// A key came up. After a Tab that left Blood, the surface still has the focus only when the
+    /// host has nothing else to focus. Then Tab goes round inside Blood.
+    fn key_up(&mut self, ev: &KeyEvent, tx: &mut Tx) {
+        let header = self.session.header();
+        if ev.key == Key::Tab && self.focused && header.tab_left() && header.focus_id == 0 {
+            let reverse = ev.mods.shift;
+            self.dispatch_interactive_input(clock_ns(tx), &BloodInput::FocusByTab { reverse }, tx);
         }
     }
 
-    fn handle_interactive_wheel(&mut self, now_ns: u64, ev: &WheelEvent, tx: &mut Tx) {
-        if let Ok(events) = self.handle_wheel(now_ns, ev, Some(tx)) {
-            self.queue_interactive_events(events, tx);
-        }
+    /// Where the input method shows its window, in surface points.
+    fn input_method_caret(&self) -> Option<[f32; 4]> {
+        let ime = self.session.ime_state();
+        (self.input_method && self.focused && ime.active).then_some(ime.rect)
     }
 
-    fn handle_interactive_key(&mut self, now_ns: u64, ev: &KeyEvent, tx: &mut Tx) {
-        if let Ok(events) = self.handle_key(now_ns, ev, Some(tx)) {
-            self.queue_interactive_events(events, tx);
-        }
+    /// Returns whether Blood had something to scroll.
+    fn handle_interactive_wheel(&mut self, now_ns: u64, ev: &WheelEvent, tx: &mut Tx) -> bool {
+        let events = self.handle_wheel(now_ns, ev, Some(tx));
+        self.queue_interactive_events(events.unwrap_or_default(), tx);
+        self.session.header().scrolled()
     }
 
     /// Reconfigure appearance, scale, render tier, or module payload and sync host state.
@@ -312,55 +402,50 @@ impl RuneBridgeSurface {
         Ok(events)
     }
 
-    /// Dispatch a typed binary RPC to Blood and refresh Tier 1 pixels / wakeup / clipboard.
+    /// Use the session directly, for example through a generated `RpcClient`, and then refresh
+    /// pixels, clipboard, and the wake timer. [`Self::drain_events`] returns its events.
+    pub fn with_session<R>(&mut self, tx: &mut Tx, f: impl FnOnce(&mut BridgeSession) -> R) -> R {
+        self.last_now_ns = self.last_now_ns.max(clock_ns(tx));
+        let result = f(&mut self.session);
+        let events = self.session.drain_events();
+        self.sync_after_step(self.last_now_ns, Some(tx));
+        self.queue_interactive_events(events, tx);
+        result
+    }
+
+    /// Pass an input method event from `App::on_ime` to Blood's focused text field. Returns
+    /// whether a field took it. See [`Self::with_input_method`].
+    pub fn handle_ime(&mut self, event: &Ime, tx: &mut Tx) -> bool {
+        let ime = self.session.ime_state();
+        if !ime.active || matches!(event, Ime::Enabled) {
+            return false;
+        }
+        let now_ns = clock_ns(tx);
+        self.with_session(tx, |session| match event {
+            Ime::Preedit(text, selected, _) if !text.is_empty() => {
+                let end = text.len();
+                let (from, to) = selected.unwrap_or((end, end));
+                session.set_preedit(text, from as u32, to as u32)
+            }
+            Ime::Commit(text) => session
+                .commit_text(now_ns, ime.selection_anchor, ime.selection_caret, text)
+                .map(|()| true),
+            Ime::Select(range) => {
+                let (from, to) = (range.start as u32, range.end as u32);
+                session.edit(now_ns, EditOp::Select, from, to, "")
+            }
+            _ => session.clear_preedit(),
+        })
+        .is_ok()
+    }
+
+    /// Dispatch a typed binary RPC to Blood and refresh Tier 1 pixels and clipboard. This has
+    /// no [`Tx`], so it cannot start the wake timer for an animation the call began: inside a
+    /// handler use [`Self::with_session`].
     pub fn rpc(&mut self, op: u32, request: &[u8]) -> Result<Vec<u8>, blood_bridge::BridgeError> {
         let reply = self.session.rpc(op, request)?;
         self.sync_after_step(self.last_now_ns, None);
         Ok(reply)
-    }
-
-    /// Dispatch a typed binary RPC and return both the reply bytes and drained events.
-    pub fn rpc_with_tx(
-        &mut self,
-        op: u32,
-        request: &[u8],
-        tx: Option<&mut Tx>,
-    ) -> Result<(Vec<u8>, Vec<BridgeEvent>), blood_bridge::BridgeError> {
-        let reply = self.session.rpc(op, request)?;
-        self.sync_after_step(self.last_now_ns, tx);
-        let events = self.session.drain_events();
-        Ok((reply, events))
-    }
-
-    /// Forward a Rune [`PointerEvent`] into Blood.
-    pub fn handle_pointer(
-        &mut self,
-        now_ns: u64,
-        ev: &PointerEvent,
-        mods: u32,
-        is_down: Option<bool>,
-        tx: Option<&mut Tx>,
-    ) -> Result<Vec<BridgeEvent>, blood_bridge::BridgeError> {
-        let input = match is_down {
-            Some(true) => BloodInput::PointerDown {
-                x: ev.x,
-                y: ev.y,
-                button: keys::BUTTON_LEFT,
-                mods,
-            },
-            Some(false) => BloodInput::PointerUp {
-                x: ev.x,
-                y: ev.y,
-                button: keys::BUTTON_LEFT,
-                mods,
-            },
-            None => BloodInput::PointerMove {
-                x: ev.x,
-                y: ev.y,
-                mods,
-            },
-        };
-        self.dispatch_input(now_ns, &input, tx)
     }
 
     /// Forward a Rune [`WheelEvent`] into Blood.
@@ -388,16 +473,19 @@ impl RuneBridgeSurface {
         let mut all = Vec::new();
         let pairs = rune_key_events_to_blood(ev);
         let mut t = now_ns;
-        let is_text = matches!(&ev.key, Key::Text(_))
-            && !ev.mods.ctrl
-            && !ev.mods.cmd
-            && !ev.mods.logo
-            && !ev.mods.alt;
+        // Option on macOS and AltGr elsewhere type characters, so they are not shortcuts.
+        let is_text = matches!(&ev.key, Key::Text(_)) && !ev.is_command_chord();
+        let repeat = match &tx {
+            Some(tx) if tx.key_repeat() => keys::MOD_REPEAT,
+            _ => 0,
+        };
         let mut tx = tx;
         for (code, mods) in pairs {
             let input = if is_text {
+                let mods = mods & keys::MOD_SHIFT;
                 BloodInput::Text { scalar: code, mods }
             } else {
+                let mods = mods | repeat;
                 BloodInput::Key { code, mods }
             };
             all.extend(self.dispatch_input(t, &input, tx.as_deref_mut())?);
@@ -413,9 +501,19 @@ impl RuneBridgeSurface {
     where
         F: FnMut(&NativeSlotRect) -> Option<El>,
     {
+        let root = self.render_surface(key, slot_builder, |_, _| None);
+        append_a11y_nodes(root, key, &self.session.frame(), |node, _| node)
+    }
+
+    /// What the surface shows, from pixels or as vectors, without its accessibility tree.
+    fn render_surface<F, H>(&self, key: &str, slot_builder: F, overlay_hit: H) -> El
+    where
+        F: FnMut(&NativeSlotRect) -> Option<El>,
+        H: FnMut(usize, &Quad) -> Option<El>,
+    {
         let frame = self.session.frame();
         if self.session.render_tier() == RenderTier::GpuPixels && self.session.pixels().is_some() {
-            return render_gpu_pixel_surface_inner(
+            render_gpu_pixel_surface_inner(
                 key,
                 &frame,
                 &self.pixels,
@@ -423,18 +521,19 @@ impl RuneBridgeSurface {
                 self.overlay_target.clone(),
                 self.use_intrinsic_measure,
                 slot_builder,
-                |_, _| None,
-            );
+                overlay_hit,
+            )
+        } else {
+            render_bridge_frame_inner(
+                key,
+                &frame,
+                self.cursor(),
+                self.overlay_target.clone(),
+                self.use_intrinsic_measure,
+                slot_builder,
+                overlay_hit,
+            )
         }
-        render_bridge_frame_inner(
-            key,
-            &frame,
-            self.cursor(),
-            self.overlay_target.clone(),
-            self.use_intrinsic_measure,
-            slot_builder,
-            |_, _| None,
-        )
     }
 
     /// Build a fully interactive Rune [`El`] wired to `get_surface` on both the
@@ -450,111 +549,83 @@ impl RuneBridgeSurface {
         F: FnMut(&NativeSlotRect) -> Option<El>,
     {
         let frame = self.session.frame();
-        let focus_key = key.to_owned();
+        let surface_key = key.to_owned();
         let frame_for_hit = Arc::clone(&frame);
         let make_overlay_hit = move |idx: usize, q: &Quad| -> Option<El> {
-            let [qx, qy, qw, qh] = clipped_quad_rect(&frame_for_hit, q)?;
-            let fk = focus_key.clone();
-            Some(
-                el().key(format!("{focus_key}-ov-hit-{idx}"))
-                    .size(qw, qh)
-                    .absolute(qx, qy)
-                    .hit()
-                    .a11y_hidden()
-                    .on_press(|_: &mut S| {})
-                    .on_pointer_move_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
-                        let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                        get_surface(s).dispatch_interactive_input(
-                            now_ns,
-                            &BloodInput::PointerMove {
-                                x: qx + ev.x,
-                                y: qy + ev.y,
-                                mods: 0,
-                            },
-                            tx,
-                        );
-                    })
-                    .on_drag(move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
-                        let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                        let mods = rune_mods_to_blood(drag.press_mods);
-                        let input = match drag.phase {
-                            Phase::Down => {
-                                tx.focus(fk.clone(), false);
-                                BloodInput::PointerDown {
-                                    x: qx + drag.x,
-                                    y: qy + drag.y,
-                                    button: keys::BUTTON_LEFT,
-                                    mods,
-                                }
-                            }
-                            Phase::Move => BloodInput::PointerMove {
-                                x: qx + drag.x,
-                                y: qy + drag.y,
-                                mods,
-                            },
-                            Phase::Up => BloodInput::PointerUp {
-                                x: qx + drag.x,
-                                y: qy + drag.y,
-                                button: keys::BUTTON_LEFT,
-                                mods,
-                            },
-                        };
-                        get_surface(s).dispatch_interactive_input(now_ns, &input, tx);
-                    })
-                    .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| {
-                        let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                        get_surface(s).handle_interactive_wheel(now_ns, &ev, tx);
-                        true
-                    }),
-            )
+            let [qx, qy, qw, qh] = q.clipped_bounds(&frame_for_hit.clips)?;
+            let hit = el()
+                .key(format!("{surface_key}-ov-hit-{idx}"))
+                .size(qw, qh)
+                .absolute(qx, qy)
+                .hit()
+                .a11y_hidden()
+                .on_press(|_: &mut S| {});
+            Some(attach_pointer(hit, (qx, qy), &surface_key, get_surface))
+        };
+        let focus_id = if self.focused {
+            frame.header.focus_id
+        } else {
+            0
+        };
+        let surface_key = key.to_owned();
+        let decorate = move |node: El, a: &A11yNode| -> El {
+            let node = if a.id != 0 && a.id == focus_id {
+                node.a11y_focused()
+            } else {
+                node
+            };
+            if !a.is_clickable() {
+                return node;
+            }
+            if a.kind() != A11yRole::TextField {
+                return node.a11y_actions(&[Action::Click, Action::Focus]);
+            }
+            let node = node.a11y_actions(&[Action::Focus]);
+            if a.is_read_only() {
+                return node;
+            }
+            let (id, surface_key) = (a.id, surface_key.clone());
+            node.a11y_text_actions(&[Action::SetValue])
+                .on_a11y_text_action(move |s: &mut S, action, tx: &mut Tx| {
+                    let A11yTextAction::SetValue { value } = action else {
+                        return false;
+                    };
+                    tx.focus(surface_key.clone(), false);
+                    let now_ns = clock_ns(tx);
+                    get_surface(s)
+                        .with_session(tx, |session| session.set_field_text(now_ns, id, &value))
+                        .unwrap_or(false)
+                })
         };
 
-        let base = if self.session.render_tier() == RenderTier::GpuPixels
-            && self.session.pixels().is_some()
-        {
-            render_gpu_pixel_surface_inner(
-                key,
-                &frame,
-                &self.pixels,
-                self.cursor(),
-                self.overlay_target.clone(),
-                self.use_intrinsic_measure,
-                slot_builder,
-                make_overlay_hit,
-            )
-        } else {
-            render_bridge_frame_inner(
-                key,
-                &frame,
-                self.cursor(),
-                self.overlay_target.clone(),
-                self.use_intrinsic_measure,
-                slot_builder,
-                make_overlay_hit,
-            )
+        let base = self.render_surface(key, slot_builder, make_overlay_hit);
+        let base = append_a11y_nodes(base, key, &frame, decorate);
+        let base = match self.input_method_caret() {
+            Some([x, y, w, h]) => base.child(
+                el().key(format!("{key}-ime"))
+                    .size(w.max(1.0), h.max(1.0))
+                    .absolute(x, y)
+                    .a11y_hidden()
+                    .ime_cursor(),
+            ),
+            None => base,
         };
-        attach_bridge_input_keyed(base, Some(key.to_owned()), get_surface)
+        attach_bridge_input(base, key, get_surface)
     }
 
-    fn sync_after_step(&mut self, now_ns: u64, mut tx: Option<&mut Tx>) {
+    fn sync_after_step(&mut self, now_ns: u64, tx: Option<&mut Tx>) {
         self.sync_pixels_handle();
+        let Some(tx) = tx else { return };
         if self.session.header().clipboard_dirty()
             && let Ok(Some(copied)) = self.session.take_clipboard()
         {
-            if let Some(tx) = tx.as_deref_mut() {
-                tx.copy(copied.clone());
-            }
-            self.clipboard_mirror = Some(copied);
+            tx.copy(copied);
         }
-        if let Some(tx) = tx {
-            let wakeup = if !self.pending_events.is_empty() && self.session.wakeup() == Wakeup::Idle
-            {
-                Wakeup::Now
-            } else {
-                self.session.wakeup()
-            };
-            apply_wakeup_to_tx(tx, self.wake_key, now_ns, wakeup);
-        }
+        let wakeup = match self.session.wakeup() {
+            Wakeup::Idle if !self.pending_events.is_empty() => Wakeup::Now,
+            wakeup => wakeup,
+        };
+        apply_wakeup_to_tx(tx, self.wake_key, now_ns, wakeup);
     }
 
     fn sync_pixels_handle(&mut self) {
@@ -574,24 +645,6 @@ impl RuneBridgeSurface {
             self.last_pixel_seq = px.frame_seq;
         }
     }
-}
-
-fn clipped_quad_rect(frame: &Frame, q: &Quad) -> Option<[f32; 4]> {
-    let [qx, qy, qw, qh] = q.rect;
-    if qw <= 0.0 || qh <= 0.0 {
-        return None;
-    }
-    if let Some([cx, cy, cw, ch]) = q.effective_clip(&frame.clips) {
-        let x0 = qx.max(cx);
-        let y0 = qy.max(cy);
-        let x1 = (qx + qw).min(cx + cw);
-        let y1 = (qy + qh).min(cy + ch);
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        return Some([x0, y0, x1 - x0, y1 - y0]);
-    }
-    Some([qx, qy, qw, qh])
 }
 
 /// Disable Rune's implicit layout, color, opacity, and presence animations on Blood-owned
@@ -664,7 +717,7 @@ where
         // so new overlays mount immediately at opacity 1.0 with zero entrance fade, without
         // suppressing Rune transitions/entrances inside host-mounted overlay `NativeSlot`s.
         let mut pod_overlay = disable_rune_motion(
-            el().key(format!("{key}-overlay-layer"))
+            el().key(format!("{key}{OVERLAY_LAYER_KEY}"))
                 .size(frame.width.max(1.0), frame.height.max(1.0))
                 .a11y_hidden(),
         );
@@ -696,12 +749,11 @@ where
 
     let mut has_slot_or_hit = false;
     let mut slot_overlay = el()
-        .key(format!("{key}-overlay-slots"))
+        .key(format!("{key}{OVERLAY_SLOTS_KEY}"))
         .size(frame.width.max(1.0), frame.height.max(1.0));
-    for (idx, q) in frame.quads.iter().enumerate() {
-        if q.is_overlay()
-            && let Some(hit_el) = overlay_hit(idx, q)
-        {
+    // Counted among popups only, so a change elsewhere does not end a press on one of them.
+    for (idx, q) in frame.quads.iter().filter(|q| q.is_overlay()).enumerate() {
+        if let Some(hit_el) = overlay_hit(idx, q) {
             has_slot_or_hit = true;
             slot_overlay = slot_overlay.child(hit_el);
         }
@@ -733,7 +785,7 @@ pub fn render_gpu_pixel_surface<F>(
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
 {
-    render_gpu_pixel_surface_inner(
+    let root = render_gpu_pixel_surface_inner(
         key,
         frame,
         pixels,
@@ -742,7 +794,8 @@ where
         false,
         slot_builder,
         |_, _| None,
-    )
+    );
+    append_a11y_nodes(root, key, frame, |node, _| node)
 }
 
 #[expect(
@@ -811,7 +864,6 @@ where
         slot_builder,
         overlay_hit,
     );
-    root = append_a11y_nodes(root, key, frame);
     root
 }
 
@@ -828,7 +880,7 @@ pub fn render_bridge_frame<F>(
 where
     F: FnMut(&NativeSlotRect) -> Option<El>,
 {
-    render_bridge_frame_inner(
+    let root = render_bridge_frame_inner(
         key,
         frame,
         cursor,
@@ -836,7 +888,8 @@ where
         false,
         slot_builder,
         |_, _| None,
-    )
+    );
+    append_a11y_nodes(root, key, frame, |node, _| node)
 }
 
 fn render_bridge_frame_inner<F, H>(
@@ -914,80 +967,196 @@ where
         overlay_hit,
     );
 
-    root = append_a11y_nodes(root, key, frame);
     root
 }
 
-fn a11y_role_name(role: u32) -> &'static str {
+fn a11y_role_name(role: A11yRole) -> &'static str {
     match role {
-        1 => "grid",
-        2 => "region",
-        3 => "list",
-        4 => "listitem",
-        5 => "heading",
-        6 => "label",
-        7 => "button",
-        8 => "textbox",
-        9 => "switch",
-        10 => "dialog",
-        12 => "radio",
-        13 => "img",
-        _ => "group",
+        A11yRole::Group | A11yRole::Embed => "group",
+        A11yRole::Grid => "grid",
+        A11yRole::ScrollView => "region",
+        A11yRole::List => "list",
+        A11yRole::ListItem => "listitem",
+        A11yRole::Heading => "heading",
+        A11yRole::Label => "label",
+        A11yRole::Button => "button",
+        A11yRole::TextField => "textbox",
+        A11yRole::Switch => "switch",
+        A11yRole::Dialog => "dialog",
+        A11yRole::RadioButton => "radio",
+        A11yRole::Image => "img",
     }
 }
 
-fn append_a11y_nodes(mut root: El, key: &str, frame: &Frame) -> El {
-    let empty_edit = TextEdit::new("");
+/// Between a surface's key and a Blood node's id in the key of its accessibility element.
+const A11Y_KEY: &str = "-a11y-";
+/// After a surface's key, in the keys of the layers that hold its popups and what they contain.
+const OVERLAY_LAYER_KEY: &str = "-overlay-layer";
+const OVERLAY_SLOTS_KEY: &str = "-overlay-slots";
+
+fn append_a11y_nodes(
+    mut root: El,
+    key: &str,
+    frame: &Frame,
+    mut decorate: impl FnMut(El, &A11yNode) -> El,
+) -> El {
+    let mut used = BTreeSet::new();
     for (idx, a) in frame.a11y.iter().enumerate() {
-        if a.rect[2] <= 0.0 || a.rect[3] <= 0.0 {
+        if a.rect[2] <= 0.0 || a.rect[3] <= 0.0 || !a.is_meaningful() {
             continue;
         }
-        let label = a.label(&frame.names);
-        let value = a.value(&frame.names);
-        // For Blood textboxes (`role == 8`), use Rune's delegated text proxy (`text_input` +
+        // The id keeps an element the same one when others come and go, and names it in actions.
+        let known = a.id != 0 && used.insert(a.id);
+        let node_key = if known {
+            format!("{key}{A11Y_KEY}{}", a.id)
+        } else {
+            format!("{key}-a11y-extra-{idx}")
+        };
+        let kind = a.kind();
+        let (mut label, mut value) = (a.label(&frame.names), a.value(&frame.names));
+        if kind == A11yRole::Label && label.is_empty() {
+            (label, value) = (value, "");
+        }
+        // For Blood textboxes, use Rune's delegated text proxy (`text_input` +
         // `a11y_text_actions`) so AccessKit advertises `Role::TextInput` without registering an
         // opaque pointer hit-target that would swallow mouse clicks meant for Blood.
-        let mut target = if a.role == 8 {
-            text_input(&empty_edit, TextStyle::new(1.0, 400.0))
-                .key(format!("{key}-a11y-{idx}"))
-                .size(a.rect[2], a.rect[3])
-                .absolute(a.rect[0], a.rect[1])
+        let mut target = if kind == A11yRole::TextField {
+            let mut edit = TextEdit::new(value);
+            if a.id == frame.header.focus_id {
+                // Screen readers speak what the caret passes.
+                let ime = frame.header.ime_state();
+                edit.set_selection(ime.selection_anchor as usize, ime.selection_caret as usize);
+            }
+            text_input(&edit, TextStyle::new(1.0, 400.0))
+                .single_line()
                 .color(Color::TRANSPARENT)
                 .focusable(false)
-                .a11y_text_actions(&[rune::a11y::Action::SetValue])
+                .read_only(a.is_read_only())
         } else {
-            el().key(format!("{key}-a11y-{idx}"))
-                .size(a.rect[2], a.rect[3])
-                .absolute(a.rect[0], a.rect[1])
-                .role(a11y_role_name(a.role))
+            el().role(a11y_role_name(kind))
         };
+        target = target
+            .key(node_key)
+            .size(a.rect[2], a.rect[3])
+            .absolute(a.rect[0], a.rect[1]);
         if !label.is_empty() {
             target = target.label(label.to_owned());
         }
-        if !value.is_empty() && value != label {
+        if kind == A11yRole::Label {
+            // Screen readers take the words of plain text from its value.
+            target = target.a11y_value(label.to_owned());
+        } else if kind != A11yRole::TextField && !value.is_empty() && value != label {
             target = target.a11y_value(value.to_owned());
         }
         if a.is_disabled() {
             target = target.disabled(true);
         }
-        if a.is_checked() {
-            target = target.checked(true);
+        if let Some(checked) = a.checked() {
+            target = target.checked(checked);
         }
         if a.is_expanded() {
             target = target.expanded(true);
         }
-        root = root.child(target);
+        if let Some(selected) = a.selected() {
+            target = target.a11y_selected(selected);
+        }
+        root = root.child(if known { decorate(target, a) } else { target });
     }
     root
 }
 
-/// Wire standard pointer, wheel, drag, clipboard, and keyboard handlers from a Rune [`El`]
-/// into a state-held [`RuneBridgeSurface`].
-pub fn attach_bridge_input<S: 'static>(
-    surface_el: El,
+/// Rune's clock on the time line of `BridgeSession::step`.
+fn clock_ns(tx: &Tx) -> u64 {
+    (tx.clock().max(0.0) * 1_000_000_000.0) as u64
+}
+
+/// Send the pointer to Blood from an element that lies at `origin` of the surface.
+fn attach_pointer<S: 'static>(
+    target: El,
+    origin: (f32, f32),
+    surface_key: &str,
     get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
 ) -> El {
-    attach_bridge_input_keyed(surface_el, None, get_surface)
+    let (ox, oy) = origin;
+    let left_key = surface_key.to_owned();
+    let (drag_key, secondary_key) = (left_key.clone(), left_key.clone());
+    target
+        .pointer_buttons([PointerButton::Middle])
+        .on_pointer_move_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
+            let (x, y, mods) = (ox + ev.x, oy + ev.y, 0);
+            let surf = get_surface(s);
+            if surf.pointer_at.replace((x, y)) != Some((x, y)) {
+                let input = BloodInput::PointerMove { x, y, mods };
+                surf.dispatch_interactive_input(clock_ns(tx), &input, tx);
+            }
+        })
+        .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+            if !inside {
+                get_surface(s).pointer_left(&left_key, tx);
+            }
+        })
+        .on_drag(move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
+            let mods = rune_mods_to_blood(drag.press_mods);
+            let (x, y) = (ox + drag.x, oy + drag.y);
+            let button = match tx.button() {
+                PointerButton::Middle => keys::BUTTON_MIDDLE,
+                _ => keys::BUTTON_LEFT,
+            };
+            let input = match drag.phase {
+                Phase::Down => {
+                    tx.focus(drag_key.clone(), false);
+                    BloodInput::PointerDown { x, y, button, mods }
+                }
+                Phase::Move => BloodInput::PointerMove { x, y, mods },
+                // Something else took the gesture over: this must not count as a click.
+                Phase::Up if drag.cancelled() => BloodInput::Blur,
+                Phase::Up => BloodInput::PointerUp { x, y, button, mods },
+            };
+            let surf = get_surface(s);
+            surf.pointer_at = Some((x, y));
+            surf.dispatch_interactive_input(clock_ns(tx), &input, tx);
+        })
+        // Rune reports a right click as a whole, once it is over.
+        .on_secondary_press_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
+            tx.focus(secondary_key.clone(), false);
+            let (x, y) = (ox + ev.x, oy + ev.y);
+            let (button, mods) = (keys::BUTTON_RIGHT, 0);
+            let surf = get_surface(s);
+            let now_ns = clock_ns(tx);
+            for input in [
+                BloodInput::PointerDown { x, y, button, mods },
+                BloodInput::PointerUp { x, y, button, mods },
+            ] {
+                surf.dispatch_interactive_input(now_ns, &input, tx);
+            }
+        })
+        .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| {
+            get_surface(s).handle_interactive_wheel(clock_ns(tx), &ev, tx)
+        })
+}
+
+/// Send what assistive technology asks of an element of [`append_a11y_nodes`] to Blood.
+fn attach_a11y<S: 'static>(
+    root: El,
+    surface_key: &str,
+    get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
+) -> El {
+    let surface_key = surface_key.to_owned();
+    root.on_a11y_action(move |s: &mut S, target, action, tx: &mut Tx| {
+        let action = match action {
+            Action::Click => A11yAction::Press,
+            Action::Focus => A11yAction::Focus,
+            _ => return false,
+        };
+        let id = target.rsplit_once(A11Y_KEY).and_then(|t| t.1.parse().ok());
+        let Some(id) = id else {
+            return false;
+        };
+        tx.focus(surface_key.clone(), false);
+        let input = BloodInput::Accessibility { action, id };
+        get_surface(s).dispatch_interactive_input(clock_ns(tx), &input, tx);
+        true
+    })
 }
 
 fn is_rune_paste_shortcut(ev: &KeyEvent) -> bool {
@@ -999,93 +1168,49 @@ fn is_rune_paste_shortcut(ev: &KeyEvent) -> bool {
     }
 }
 
-fn attach_bridge_input_keyed<S: 'static>(
+/// Whether the host may want this key too: a shortcut other than those that edit text.
+fn is_host_chord(ev: &KeyEvent) -> bool {
+    let letter = match &ev.key {
+        Key::Command(c) => Some(*c),
+        Key::Text(s) if ev.is_command_chord() => s.chars().next(),
+        _ => None,
+    };
+    letter.is_some_and(|c| !keys::edits_text(c))
+}
+
+/// Wire standard pointer, wheel, drag, clipboard, and keyboard handlers from a Rune [`El`],
+/// keyed `key`, into a state-held [`RuneBridgeSurface`].
+pub fn attach_bridge_input<S: 'static>(
     surface_el: El,
-    focus_key: Option<String>,
+    key: &str,
     get_surface: impl Fn(&mut S) -> &mut RuneBridgeSurface + Copy + 'static,
 ) -> El {
-    surface_el
+    let surface_el = attach_a11y(surface_el, key, get_surface);
+    attach_pointer(surface_el, (0.0, 0.0), key, get_surface)
         .focusable(true)
-        .on_pointer_move_local(move |s: &mut S, ev: PointerEvent, tx: &mut Tx| {
-            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            get_surface(s).handle_interactive_pointer(now_ns, &ev, 0, None, tx);
+        .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+            get_surface(s).focus_changed(focused, tx);
         })
-        .on_drag(move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
-            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            let mods = rune_mods_to_blood(drag.press_mods);
-            let input = match drag.phase {
-                Phase::Down => {
-                    if let Some(fk) = &focus_key {
-                        tx.focus(fk.clone(), false);
-                    }
-                    BloodInput::PointerDown {
-                        x: drag.x,
-                        y: drag.y,
-                        button: keys::BUTTON_LEFT,
-                        mods,
-                    }
-                }
-                Phase::Move => BloodInput::PointerMove {
-                    x: drag.x,
-                    y: drag.y,
-                    mods,
-                },
-                Phase::Up => BloodInput::PointerUp {
-                    x: drag.x,
-                    y: drag.y,
-                    button: keys::BUTTON_LEFT,
-                    mods,
-                },
-            };
-            get_surface(s).dispatch_interactive_input(now_ns, &input, tx);
-        })
-        .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| {
-            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            get_surface(s).handle_interactive_wheel(now_ns, &ev, tx);
-            true
+        // A popup closes when the user presses the host's own content, which still gets the press.
+        .on_any_press(move |s: &mut S, _, at: PointerEvent, tx: &mut Tx| {
+            let surf = get_surface(s);
+            let inside = at.x >= 0.0 && at.x < at.w && at.y >= 0.0 && at.y < at.h;
+            if !inside && surf.frame().press_closes_popup(at.x, at.y) {
+                surf.dispatch_interactive_input(clock_ns(tx), &BloodInput::PressOutside, tx);
+            }
         })
         .on_paste(move |s: &mut S, pasted: &str, tx: &mut Tx| {
-            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
             let surf = get_surface(s);
-            let _ = surf.session_mut().set_clipboard(pasted);
-            surf.dispatch_interactive_input(
-                now_ns,
-                &BloodInput::Key {
-                    code: u32::from(b'v'),
-                    mods: keys::MOD_SUPER,
-                },
-                tx,
-            );
+            if surf.focused {
+                surf.paste(pasted, tx);
+            }
         })
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-            let surf = get_surface(s);
-            if is_rune_paste_shortcut(ev) {
-                tx.read_clipboard(move |s: &mut S, content: &ClipboardContent, tx: &mut Tx| {
-                    let cb_now_ns = (tx.clock().max(0.0) * 1_000_000_000.0) as u64;
-                    let surf = get_surface(s);
-                    let _ = surf.session_mut().set_clipboard(content.text());
-                    surf.dispatch_interactive_input(
-                        cb_now_ns,
-                        &BloodInput::Key {
-                            code: u32::from(b'v'),
-                            mods: keys::MOD_SUPER,
-                        },
-                        tx,
-                    );
-                });
-                return true;
-            }
-            let mapped = rune_key_events_to_blood(ev);
-            if mapped.is_empty() {
-                return false;
-            }
-            // Leave global OS Command-Q/W chords to the host unless Blood has an active modal/focus.
-            if matches!(ev.key, Key::Command('q' | 'w')) && !surf.frame().header.has_modal() {
-                return false;
-            }
-            surf.handle_interactive_key(now_ns, ev, tx);
-            true
+            get_surface(s).take_key(ev, tx, get_surface)
+        })
+        .on_key_up(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            get_surface(s).key_up(ev, tx);
+            false
         })
 }
 
@@ -2124,7 +2249,8 @@ mod tests {
                 value_at: 0,
                 value_len: 0,
                 role: 8,
-                flags: 0,
+                id: 7,
+                ..Default::default()
             }],
         );
         let session = BridgeSession::open(
@@ -2390,7 +2516,7 @@ mod tests {
             surf: RuneBridgeSurface,
         }
         let mock = MockTransport::new();
-        mock.set_quads(vec![
+        let quads = vec![
             Quad {
                 rect: [0.0, 0.0, 80.0, 30.0],
                 clip: [0.0; 4],
@@ -2414,7 +2540,8 @@ mod tests {
                 flags: blood_bridge::abi::QUAD_OVERLAY,
                 kind: 0,
             },
-        ]);
+        ];
+        mock.set_quads(quads.clone());
         let session = BridgeSession::open(
             Arc::clone(&mock) as Arc<dyn BridgeTransport>,
             400.0,
@@ -2467,7 +2594,7 @@ mod tests {
         assert_eq!(rt.find("blood-surf-overlay-layer"), Some((220.0, 190.0)));
         // Overlay quad is blood-local (10, 80, 120, 40) -> window (30..150, 120..160) -> center (90, 140),
         // completely outside clipped-host (20..120, 40..90).
-        assert_eq!(rt.find("blood-surf-ov-hit-1"), Some((90.0, 140.0)));
+        assert_eq!(rt.find("blood-surf-ov-hit-0"), Some((90.0, 140.0)));
         rt.pointer_down(90.0, 140.0);
         rt.pointer_up(90.0, 140.0);
         rt.frame(0.05);
@@ -2483,6 +2610,45 @@ mod tests {
             (got_x - 70.0).abs() <= 1.0 && (got_y - 100.0).abs() <= 1.0,
             "expected Blood-local (70, 100) on frame 1, got ({got_x}, {got_y}), steps={steps:?}"
         );
+        // A quad that goes away elsewhere must not end a press on the popup, whatever button.
+        for (button, wire) in [
+            (rune::PointerButton::Primary, keys::BUTTON_LEFT),
+            (rune::PointerButton::Middle, keys::BUTTON_MIDDLE),
+        ] {
+            mock.set_quads(quads.clone());
+            rt.frame(0.05);
+            rt.button_down(90.0, 140.0, button);
+            mock.set_quads(vec![quads[1]]);
+            rt.pointer_move(91.0, 140.0);
+            rt.frame(0.05);
+            rt.button_up(91.0, 140.0, button);
+            rt.frame(0.05);
+            let steps = mock.recorded_steps();
+            let ends = steps.iter().rev().find(|s| {
+                s.0 == blood_bridge::HostEventKind::Up as u32
+                    || s.0 == blood_bridge::HostEventKind::Blur as u32
+            });
+            let &(kind, mods, _, _) = ends.expect("an end of the press");
+            assert_eq!(kind, blood_bridge::HostEventKind::Up as u32);
+            assert_eq!(mods >> keys::BUTTON_SHIFT & 3, wire);
+        }
+        mock.set_quads(quads);
+        rt.frame(0.05);
+        // Hover goes on from the surface to its popup, and ends only outside both.
+        let mut pointer_at = |x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.frame(0.05);
+            let steps = mock.recorded_steps();
+            let mut moves = steps.iter().rev();
+            let last = moves.find(|s| s.0 == blood_bridge::HostEventKind::Move as u32);
+            last.map(|&(_, _, x, y)| (x / 16, y / 16))
+        };
+        assert_eq!(pointer_at(40.0, 60.0), Some((20, 20)));
+        assert_eq!(pointer_at(90.0, 140.0), Some((70, 100)));
+        assert_eq!(pointer_at(390.0, 290.0), Some((-16, -16)));
+        assert_eq!(pointer_at(90.0, 140.0), Some((70, 100)));
+        assert_eq!(pointer_at(40.0, 60.0), Some((20, 20)));
+        assert_eq!(pointer_at(390.0, 290.0), Some((-16, -16)));
     }
 
     #[test]

@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::abi::{BRIDGE_ABI_VERSION, HEADER_WORDS};
+use crate::abi::{
+    BRIDGE_ABI_VERSION, HEADER_WORDS, RPC_BAD_REQUEST, RPC_NO_SESSION, RPC_STATUS_MIN,
+    RPC_UNKNOWN_OP,
+};
 use crate::session::BridgeTransport;
 
 /// Errors returned while loading or invoking a Blood bridge module.
@@ -39,6 +42,24 @@ pub enum BridgeError {
         message: String,
     },
     CallFailed(&'static str),
+    /// The module has no operation with this number.
+    UnknownOp {
+        op: u32,
+    },
+    /// The module could not decode the request; its model is unchanged.
+    BadRequest {
+        op: u32,
+    },
+    /// The session is gone, usually because an earlier call trapped. Use
+    /// [`BridgeSession::restart`](crate::BridgeSession::restart) to start again.
+    SessionLost {
+        cause: String,
+    },
+    /// The library was built from a different schema than this host.
+    SchemaMismatch {
+        expected: u64,
+        found: u64,
+    },
     MalformedReply {
         op: u32,
     },
@@ -76,6 +97,27 @@ impl fmt::Display for BridgeError {
                 write!(f, "Blood runtime trapped (code {code}): {message}")
             }
             Self::CallFailed(op) => write!(f, "blood-bridge FFI call `{op}` returned failure"),
+            Self::UnknownOp { op } => {
+                write!(f, "the Blood module has no RPC operation {op}")
+            }
+            Self::BadRequest { op } => {
+                write!(
+                    f,
+                    "the Blood module could not decode the request for RPC op {op}"
+                )
+            }
+            Self::SessionLost { cause } if cause.is_empty() => write!(
+                f,
+                "the blood-bridge session no longer exists, or was opened on another thread"
+            ),
+            Self::SessionLost { cause } => {
+                write!(f, "the blood-bridge session ended after a trap: {cause}")
+            }
+            Self::SchemaMismatch { expected, found } => write!(
+                f,
+                "the Blood library was built from a different schema (host {expected:016x}, \
+                 library {found:016x}); regenerate the bindings and rebuild both sides"
+            ),
             Self::MalformedReply { op } => {
                 write!(
                     f,
@@ -192,6 +234,30 @@ mod os {
             unsafe { dlsym(self.0, name.as_ptr()) }
         }
     }
+
+    /// Open `path` through a copy with other class names if this process already has a class
+    /// that the library brings. `None` if it has not, or if the copy does not load: a program
+    /// signed for release may refuse it.
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_apart(path: &Path) -> Option<RawLib> {
+        type FnGetClass = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+        // Without the Objective-C runtime there are no classes either.
+        let get_class = unsafe { dlsym(RTLD_DEFAULT, c"objc_getClass".as_ptr()) };
+        if get_class.is_null() {
+            return None;
+        }
+        // SAFETY: This is the signature that <objc/runtime.h> declares.
+        let get_class = unsafe { std::mem::transmute::<*mut c_void, FnGetClass>(get_class) };
+        let copy = crate::objc::renamed_copy(path, |name| {
+            CStr::from_bytes_with_nul(name)
+                .is_ok_and(|name| !unsafe { get_class(name.as_ptr()) }.is_null())
+        })?;
+        let lib = RawLib::open(&copy).ok();
+        // The mapping stays without the file.
+        let _ = copy.parent().map(std::fs::remove_dir_all);
+        lib
+    }
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -236,7 +302,10 @@ type FnClearPreedit = unsafe extern "C" fn(u64) -> bool;
 type FnSetClipboard = unsafe extern "C" fn(u64, *const u8, usize) -> bool;
 type FnTakeClipboard = unsafe extern "C" fn(u64, *mut u8, usize) -> u32;
 type FnDispatchRpc =
-    unsafe extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize, *mut u32, usize) -> u32;
+    unsafe extern "C" fn(u64, u64, u32, *const u8, usize, *mut u8, usize, *mut u32, usize) -> u32;
+type FnReadReply = unsafe extern "C" fn(u64, *mut u8, usize) -> u32;
+type FnSchemaFingerprint = unsafe extern "C" fn() -> u64;
+type FnRunBackground = unsafe extern "C" fn(u32, *const u8, usize, *mut u32, usize) -> u64;
 type FnReadF32U32 = unsafe extern "C" fn(u64, *mut f32, usize, *mut u32, usize) -> u32;
 type FnReadF32 = unsafe extern "C" fn(u64, *mut f32, usize) -> u32;
 type FnReadBytes = unsafe extern "C" fn(u64, *mut u8, usize) -> u32;
@@ -290,6 +359,10 @@ pub struct DynamicBridgeLibrary {
     set_clipboard: Option<FnSetClipboard>,
     take_clipboard: Option<FnTakeClipboard>,
     dispatch_rpc: Option<FnDispatchRpc>,
+    read_reply: Option<FnReadReply>,
+    schema_fingerprint: Option<FnSchemaFingerprint>,
+    run_background: Option<FnRunBackground>,
+    background_reply: Option<FnReadReply>,
     read_quads: FnReadF32U32,
     read_tris: FnReadF32U32,
     read_strokes: FnReadF32U32,
@@ -343,10 +416,17 @@ impl DynamicBridgeLibrary {
             return Ok(existing);
         }
 
-        let raw = os::RawLib::open(path_ref).map_err(|reason| BridgeError::LoadFailed {
-            path: path_ref.to_path_buf(),
-            reason,
-        })?;
+        #[cfg(target_os = "macos")]
+        let apart = os::open_apart(&key);
+        #[cfg(not(target_os = "macos"))]
+        let apart = None;
+        let raw = match apart {
+            Some(raw) => raw,
+            None => os::RawLib::open(&key).map_err(|reason| BridgeError::LoadFailed {
+                path: path_ref.to_path_buf(),
+                reason,
+            })?,
+        };
 
         let abi_version: FnAbiVersion = load_req(&raw, "blood_bridge_abi_version")?;
         let found = unsafe { abi_version() };
@@ -380,6 +460,10 @@ impl DynamicBridgeLibrary {
             set_clipboard: load_opt(&raw, "blood_bridge_set_clipboard"),
             take_clipboard: load_opt(&raw, "blood_bridge_take_clipboard"),
             dispatch_rpc: load_opt(&raw, "blood_bridge_dispatch_rpc"),
+            read_reply: load_opt(&raw, "blood_bridge_read_reply"),
+            schema_fingerprint: load_opt(&raw, "blood_bridge_schema_fingerprint"),
+            run_background: load_opt(&raw, "blood_bridge_run_background"),
+            background_reply: load_opt(&raw, "blood_bridge_background_reply"),
             read_quads: load_req(&raw, "blood_bridge_read_quads")?,
             read_tris: load_req(&raw, "blood_bridge_read_tris")?,
             read_strokes: load_req(&raw, "blood_bridge_read_strokes")?,
@@ -404,12 +488,18 @@ impl DynamicBridgeLibrary {
     }
 
     fn ensure_thread_entered(&self) {
+        assert!(self.enter_thread(), "this thread is already ending");
+    }
+
+    /// Let this thread run Blood code. False once the thread is ending and has left Blood,
+    /// which destructors of other thread-locals can still see.
+    fn enter_thread(&self) -> bool {
         let Some(enter) = self.thread_enter else {
-            return;
+            return true;
         };
         let lib_id = self.lib_id;
         let leave = self.thread_leave;
-        BLOOD_THREAD_HOOKS.with(|cell| {
+        let entered = BLOOD_THREAD_HOOKS.try_with(|cell| {
             let mut hooks = cell.borrow_mut();
             if hooks.entered.contains(&lib_id) {
                 return;
@@ -422,6 +512,7 @@ impl DynamicBridgeLibrary {
                 }
             }
         });
+        entered.is_ok()
     }
 
     fn check_trap(&self) -> Result<(), BridgeError> {
@@ -470,6 +561,31 @@ impl DynamicTransport {
     }
 }
 
+/// Error for a failure status returned in place of a reply length.
+fn rpc_failure(op: u32, status: u32) -> BridgeError {
+    match status {
+        RPC_UNKNOWN_OP => BridgeError::UnknownOp { op },
+        RPC_BAD_REQUEST => BridgeError::BadRequest { op },
+        RPC_NO_SESSION => BridgeError::SessionLost {
+            cause: String::new(),
+        },
+        _ => BridgeError::CallFailed("blood_bridge_dispatch_rpc"),
+    }
+}
+
+/// Refuse `transport` when its module was built from a schema other than `expected`. Modules
+/// that do not report a fingerprint are accepted.
+pub fn check_schema(transport: &dyn BridgeTransport, expected: u64) -> Result<(), BridgeError> {
+    compare_schema(transport.schema_fingerprint(), expected)
+}
+
+pub(crate) fn compare_schema(found: Option<u64>, expected: u64) -> Result<(), BridgeError> {
+    match found {
+        Some(found) if found != expected => Err(BridgeError::SchemaMismatch { expected, found }),
+        _ => Ok(()),
+    }
+}
+
 fn slice_ptr(bytes: &[u8]) -> (*const u8, usize) {
     if bytes.is_empty() {
         (std::ptr::null(), 0)
@@ -507,7 +623,9 @@ impl BridgeTransport for DynamicTransport {
     }
 
     fn destroy(&self, handle: u64) -> bool {
-        self.lib.ensure_thread_entered();
+        if !self.lib.enter_thread() {
+            return false;
+        }
         let ok = unsafe { (self.lib.destroy)(handle) };
         let _ = self.lib.check_trap();
         ok
@@ -662,6 +780,7 @@ impl BridgeTransport for DynamicTransport {
     fn dispatch_rpc(
         &self,
         handle: u64,
+        now_ns: u64,
         op: u32,
         req: &[u8],
         reply_out: &mut [u8],
@@ -678,6 +797,7 @@ impl BridgeTransport for DynamicTransport {
         let n = unsafe {
             f(
                 handle,
+                now_ns,
                 op,
                 req_ptr,
                 req_len,
@@ -688,7 +808,59 @@ impl BridgeTransport for DynamicTransport {
             )
         };
         self.lib.check_trap()?;
+        if n >= RPC_STATUS_MIN {
+            return Err(rpc_failure(op, n));
+        }
         Ok(n as usize)
+    }
+
+    fn read_reply(&self, handle: u64, out: &mut [u8]) -> usize {
+        let Some(f) = self.lib.read_reply else {
+            return 0;
+        };
+        self.lib.ensure_thread_entered();
+        let (p, l) = mut_slice_ptr(out);
+        let n = unsafe { f(handle, p, l) };
+        if self.lib.check_trap().is_err() || n >= RPC_STATUS_MIN {
+            0
+        } else {
+            n as usize
+        }
+    }
+
+    fn schema_fingerprint(&self) -> Option<u64> {
+        self.lib.ensure_thread_entered();
+        self.lib.schema_fingerprint.map(|f| unsafe { f() })
+    }
+
+    fn run_background(&self, op: u32, req: &[u8]) -> Result<Vec<u8>, BridgeError> {
+        let (Some(run), Some(read)) = (self.lib.run_background, self.lib.background_reply) else {
+            return Err(BridgeError::MissingSymbol {
+                symbol: "blood_bridge_run_background",
+            });
+        };
+        self.lib.ensure_thread_entered();
+        let (ptr, len) = slice_ptr(req);
+        let mut status = [0u32; 1];
+        let reply = unsafe { run(op, ptr, len, status.as_mut_ptr(), status.len()) };
+        self.lib.check_trap()?;
+        if reply == 0 {
+            return Err(rpc_failure(op, status[0]));
+        }
+        let mut out = Vec::new();
+        loop {
+            let (p, l) = mut_slice_ptr(&mut out);
+            let n = unsafe { read(reply, p, l) };
+            self.lib.check_trap()?;
+            if n >= RPC_STATUS_MIN {
+                return Err(BridgeError::CallFailed("blood_bridge_background_reply"));
+            }
+            if n as usize <= out.len() {
+                out.truncate(n as usize);
+                return Ok(out);
+            }
+            out.resize(n as usize, 0);
+        }
     }
 
     fn read_quads(&self, handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize {

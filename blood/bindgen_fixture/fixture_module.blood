@@ -3,10 +3,22 @@
 namespace bindgen_fixture
 
 priv const OP_COUNT_STEPS: u32 = 0x100u32
+/// Replies with as many bytes as the request's `u32` says, and changes the model.
+priv const OP_FILL: u32 = 0x101u32
+/// Traps, for hosts that test how they handle a crash.
+priv const OP_TRAP: u32 = 0x102u32
+/// Queues as many events as the request's `u32` says.
+priv const OP_FLOOD: u32 = 0x103u32
+/// Shows nothing more, a form (1), a list to scroll with a menu over it (2), the form with a popup
+/// that closes when pressed outside (3), or the form with a dialog (4), as the request's `u32`
+/// says. Replies with the text field's value.
+priv const OP_FORM: u32 = 0x104u32
 
-@derive(Copy)
 priv enum FixtureMsg {
     Tap
+    Rename { change: ui.FieldChange }
+    Loud { on: bool }
+    Close
 }
 
 priv struct FixtureModel {
@@ -17,6 +29,9 @@ priv struct FixtureModel {
     steps: u32 = 0
     edits: u32 = 0
     taps: u32 = 0
+    page: u32 = 0
+    name: ui.TextField = ui.TextField { value: "Привіт 🌸 all" }
+    loud: bool = true
     /// One bit per function that reached the clock its exports provide.
     clocks: u32 = 0
 }
@@ -27,9 +42,36 @@ priv fn FixtureModel.used_clock(mut m: FixtureModel, bit: u32) needs { std.sys.C
 }
 
 priv fn draw_fixture(m: FixtureModel, mut v: ui.View<FixtureMsg>) {
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_page(m, mut v)
+        if m.page == 3 {
+            ui.kit.popover(mut v, "popup", true, .Light, ui.kit.PopoverConfig { width: 120.0 }, FixtureMsg.Close, { mut v =>
+                v.button("inside", "Inside", FixtureMsg.Tap)
+            })
+        }
+        if m.page == 4 {
+            ui.kit.dialog(mut v, "dialog", true, "Sure?", .Light, FixtureMsg.Close, { mut v =>
+                v.button("yes", "Yes", FixtureMsg.Tap)
+            })
+        }
+    }
+}
+
+priv fn draw_page(m: FixtureModel, mut v: ui.View<FixtureMsg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         v.button("tap", "${m.query} ${m.seed}", FixtureMsg.Tap)
         for i in 0u32..m.nodes { v.surface("slot$i", i + 1, .Fixed(10.0), .Fixed(10.0)) }
+        if m.page == 2 {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fixed(60.0) }) { mut v =>
+                for i in 0u32..12 { v.surface("row$i", 100 + i, .Fixed(10.0), .Fixed(20.0)) }
+            }
+            ui.kit.menu(mut v, "menu", ["Open", "Close"], .Light, { _i => FixtureMsg.Tap })
+        }
+        if m.page == 1 || m.page >= 3 {
+            v.text("note", "Plain note", ui.StyleId.none())
+            v.text_field("name", "Name", m.name, ui.FieldSpec {}, { move change => FixtureMsg.Rename { change: move change } })
+            v.toggle("loud", "Loud", m.loud, { on => FixtureMsg.Loud { on } })
+        }
     }
 }
 
@@ -48,6 +90,9 @@ priv fn on_fixture(
             m.taps += 1
             emit_row_activated(mut outbox, m.taps, RowActivatedEvent {})
         }
+        .Rename { change } => { let _ = m.name.apply_change(change) }
+        .Loud { on } => { m.loud = on }
+        .Close => { m.page = 1 }
     }
     move cmds
 }
@@ -105,8 +150,31 @@ priv fn rpc_fixture(
         reply.write_u32(s.model.steps)
         return .ReadOnly
     }
+    if op == OP_FORM {
+        let r = blood_bridge.BinReader.new()
+        s.model.page = r.read_u32(req) ?? 0u32
+        reply.write_str(s.model.name.value)
+        return .Changed
+    }
+    if op == OP_FILL || op == OP_TRAP || op == OP_FLOOD {
+        let r = blood_bridge.BinReader.new()
+        let .Some(n) = r.read_u32(req) else { return .BadRequest }
+        if op == OP_TRAP {
+            let none: Vec<u32> = []
+            s.model.taps = none[n.to_u64()]
+        }
+        s.model.taps += 1
+        for i in 0u32..n {
+            if op == OP_FILL {
+                reply.write_u8((i % 251u32).to_u8())
+            } else {
+                emit_row_activated(mut s.host.outbox, i, RowActivatedEvent {})
+            }
+        }
+        return .Changed
+    }
     if op != blood_bridge.OP_COMMIT_TREE { return .Unhandled }
-    let .Some(tree) = blood_bridge.decode_tree_envelope(req) else { return .Unhandled }
+    let .Some(tree) = blood_bridge.decode_tree_envelope(req) else { return .BadRequest }
     s.model.nodes = tree.nodes.len().to_u32()
     reply.write_u32(s.model.nodes)
     .Changed
@@ -121,6 +189,19 @@ priv fn handle_set_filter(
     m.query = args.query
     emit_row_activated(mut outbox, 9u32, RowActivatedEvent {})
     SetFilterReply { total: args.limit ?? 0u32, matched: m.query.len().to_u32() }
+}
+
+/// Runs on a host worker thread, so it gets no model.
+priv fn handle_load_rows(move args: LoadRowsRequest) -> LoadRowsReply needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let rows: Vec<str> = []
+    for i in 0u32..args.count { rows.push(if now > 0 { "row $i" } else { "no clock" }) }
+    LoadRowsReply { rows: move rows }
+}
+
+priv fn apply_load_rows(mut m: FixtureModel, mut outbox: blood_bridge.EventOutbox, move reply: LoadRowsReply) {
+    m.query = "${reply.rows.len()} rows"
+    emit_row_activated(mut outbox, reply.rows.len().to_u32(), RowActivatedEvent {})
 }
 
 priv fn handle_ping(m: FixtureModel) -> PingReply {

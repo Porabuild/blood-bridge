@@ -45,6 +45,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo check -p blood-bridge --locked --target wasm32-unknown-unknown --lib
 COUNTER_BRIDGE_LIB=./counter_demo.dll cargo run -p blood-bridge-counter-example --locked
 cargo run -p blood-bridge-counter-example --features live --locked  # the same through build.rs
+
+# 4. Rust crates against a real module. Without the variable these tests pass without checking anything.
+blood build bindgen_fixture --emit cdylib --release --rt-prefix blood_bridge -o bindgen_fixture.dll
+BLOOD_BRIDGE_FIXTURE_LIB="$PWD/bindgen_fixture.dll" \
+  cargo test -p blood-bridge -p blood-bridge-gpui -p blood-bridge-rune --test live --locked -- --test-threads=2
 ```
 
 ## Pull Requests

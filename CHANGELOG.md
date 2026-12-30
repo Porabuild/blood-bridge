@@ -9,14 +9,33 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `examples/counter` answers `QueryState` with the current event count instead of the last frame's, and refuses a malformed `QueryState` request. It opens with full motion instead of reduced.
-- **Breaking:** `blood-bindgen` is now written in Blood (`blood/bindgen`) and no longer needs Python. Options and generated code are unchanged, apart from the fix below. `blood-bindgen generate` exits `2` (was `1`) on invalid input.
+- **Breaking:** `blood-bindgen` is now written in Blood (`blood/bindgen`) and no longer needs Python. Options are unchanged. Generated code needs `blood-bridge` 0.2 and also has `SCHEMA_FINGERPRINT`, `load`, and methods for background RPCs. Schema names that cannot work in Blood or Rust are refused. `blood-bindgen generate` exits `2` (was `1`) on invalid input.
+- **Breaking:** the C-ABI is version 2, so rebuild modules together with their host. Hand-written exports need changes; `--exports-out` writes them for you:
+  - `dispatch_rpc` returns a status above `RPC_STATUS_MIN` for an unknown operation, a bad request, or a missing session.
+  - New exports `read_reply` and `schema_fingerprint`.
+  - `read_a11y` returns the whole accessibility tree, 12 words per node, with ids, positions in sets, and what can be clicked.
+  - The header counts dropped events, and GPU frames have exactly `size × scale` pixels at fractional scales.
+- **Breaking:** `BridgeTransport::dispatch_rpc` also takes the time, `BridgeError` has more variants, and `BridgeHeader` and `A11yNode` have more public fields.
+- **Breaking:** the `A11yNode::flags` constants have other values (see Fixed).
+- **Breaking:** `blood_bridge_rune::attach_bridge_input` takes the key of the element.
 - Releases attach `blood-bindgen` binaries for Linux x64, macOS arm64, and Windows x64 instead of a Python wheel and sdist.
 
 ### Added
 
-- `blood-bindgen generate --exports-out` writes all 23 `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs, and a `provide` list for host services such as files and network ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
+- `blood-bindgen generate --exports-out` writes all `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs, and a `provide` list for host services such as files and network ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
 - `blood-bindgen init` creates a project with a Blood module and a Rust host that runs with `cargo run`.
 - `blood-bridge-build`: a `build.rs` helper that regenerates bindings and builds the Blood module. `cargo run -p blood-bridge-counter-example --features live` uses it.
+- Background RPCs: `"background": true` runs a handler on a worker thread while the UI goes on.
+- Schema fingerprints: the generated `load` and `RpcClient` refuse a module built from another schema.
+- `HotReload` and `BridgeSession::reload` swap in a rebuilt module while the host runs. `BridgeSession::restart` starts again after a trap.
+- `BridgeError::UnknownOp`, `BadRequest`, `SessionLost`, and `SchemaMismatch`.
+- `blood-bridge-gpui`: controls and text are visible to screen readers, which can press, focus, and edit them, and follow the caret.
+- `blood-bridge-rune`: screen reader actions, the caret of the focused field for screen readers, input method support (`with_input_method`, `handle_ime`), and `with_session`.
+- Both adapters: right and middle click, key repeat, and pointer leave.
+- Tab leaves the view after Blood's last control and enters it at the first, in both adapters, and a press elsewhere in the host closes an open Blood popup. Other hosts use `BloodInput::FocusByTab`, `BloodInput::PressOutside`, `BridgeHeader::tab_left`, and `BridgeHeader::has_popup`.
+- `BridgeSession::set_field_text`, `commit_text`, `requeue_events`, and `dropped_events`.
+- `BridgeHeader::scrolled`, `Quad::clipped_bounds`, and `BloodInput::POINTER_AWAY`.
+- Live tests that run the Rust crates against a real Blood module on all three platforms.
 - RPCs can be marked `"read_only": true`: their handlers cannot change the model, and answering them does not redraw.
 - `blood_bridge`: `BridgeHost.invalidate`, `BridgeHost.write_current_header`, `write_reply`, and `RpcOutcome`.
 - `blood_bindgen` can be fetched as a Blood package, so projects can pin the generator in `package.lock`.
@@ -24,12 +43,38 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- RPC replies over 64 KB were lost after the operation had already run.
+- Events over the outbox limit disappeared without a trace. The limits are higher, and the host can read the count.
+- A checked switch was announced as disabled, and other accessibility states were mixed up, because Rust read the wrong bits.
+- Screen readers missed plain text, and in Rune heard every text field as empty.
+- Text went to the start of a field after a click when it came from an input method, and compositions replaced the wrong characters.
+- A press that the system or another gesture took over still counted as a click.
+- Option (macOS) and AltGr characters did nothing in Rune, and ran shortcuts in GPUI.
+- In GPUI, keys were lost to the input method when no text field had the keyboard.
+- Setting a field to empty text did nothing.
+- The view took every wheel event and shortcut, so a page around it could not scroll and the host's own shortcuts did not work. It now leaves the ones Blood does not use to the host.
+- In GPUI, hover stayed after the pointer left a popup, and releasing one mouse button ended a drag with another.
+- In GPUI, borders without a fill were not drawn.
+- A surface resized to nothing, as when a window is minimized, stayed empty afterwards.
+- `measure()` in GPU mode was about a pixel too small, which cut off text.
+- Content of a region closed to zero height was drawn without a clip.
+- Generated code did not compile for docs and defaults with quotes, `$`, or control characters, or for some names; those that cannot work are now refused.
+- A corrupt length in a reply could reserve gigabytes of memory.
 - Generated `RpcClient` methods with short names now pass `cargo fmt --check`.
-- Documentation listed 20 C-ABI exports; there are 23.
+- Documentation listed 20 C-ABI exports; there were 23, and are 25 now.
+- Tab went round inside a Blood view and never reached the host's own controls again.
+- In Rune, a control of the host inside a `NativeSlot` never got its own keys. Blood took them.
+- In GPUI, text that an input method had not finished moved to the next field, or was lost, when the focus moved.
+- After the GPU was lost, hosts went on showing the last picture.
+- In GPUI, a Blood control that got the keyboard with the view showed no focus, and screen readers did not name it, until the next input.
+- On macOS, two Blood modules in one program, or one reloaded, shared Objective-C classes, and macOS warned that they were "implemented in both".
 
 ### Removed
 
 - The Python package `tools/blood-bindgen`.
+- `BridgeHost.copy_rpc_reply`; use `read_reply`.
+- In Rune, `RuneBridgeSurface::rpc_with_tx` (use `with_session`), `handle_pointer` (use `dispatch_input`), and `last_clipboard_write`.
+- `Frame::overlay_bounds`; use `Frame::popup_at`.
 
 ## [0.1.2] - 2026-12-29
 

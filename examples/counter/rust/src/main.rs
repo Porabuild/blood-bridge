@@ -6,9 +6,7 @@
 )]
 mod protocol_gen;
 
-use std::sync::Arc;
-
-use blood_bridge::{BridgeSession, BridgeTransport, DynamicTransport, RenderTier, Wakeup};
+use blood_bridge::{BridgeSession, RenderTier, Wakeup};
 use protocol_gen::{
     IncrementRequest, ModuleEvent, QueryStateRequest, RpcClient, SetLabelRequest, StateReply,
 };
@@ -30,8 +28,8 @@ fn main() {
         return;
     };
 
-    let transport: Arc<dyn BridgeTransport> =
-        Arc::new(DynamicTransport::load(&lib_path).expect("load counter_demo cdylib"));
+    // Refuses a module that was built from another version of `schema.json`.
+    let transport = protocol_gen::load(&lib_path).expect("load counter_demo cdylib");
     let mut session = BridgeSession::open(transport, 360.0, 200.0, 1.0, RenderTier::VectorPod, &[])
         .expect("open BridgeSession");
 

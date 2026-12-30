@@ -135,7 +135,7 @@ test "literal defaults keep their exact values" {
     assert l.low == std.i64.MIN && l.high == std.u64.MAX
     assert l.small == -2147483648 && l.byte == 255u8 && l.port == 65535u16
     assert l.huge == 1e16 && l.tiny == 0.00001
-    assert l.text == "tab\t \"q\" \\ é🌸"
+    assert l.text == "tab\t \"q\" \\ é🌸 $$5 $${x} \u{1}"
 }
 
 /// The same bytes are asserted in `crates/blood-bridge/tests/bindgen_fixture.rs`.

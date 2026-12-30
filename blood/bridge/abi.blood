@@ -5,7 +5,7 @@
 /// WebGPU/WASM, or any custom native host.
 namespace blood_bridge
 
-pub const BRIDGE_ABI_VERSION: u32 = 1u32
+pub const BRIDGE_ABI_VERSION: u32 = 2u32
 pub const HEADER_WORDS: u64 = 48u64
 
 // Header flag bits (`header[1]`)
@@ -21,6 +21,20 @@ pub const FLAG_IME_ACTIVE: u32 = 256u32
 pub const FLAG_IME_CANCEL: u32 = 512u32
 pub const FLAG_GPU_PIXELS_READY: u32 = 1024u32
 pub const FLAG_DARK: u32 = 2048u32
+/// The wheel event of this step moved something. Without it, the host can scroll its own content.
+pub const FLAG_SCROLLED: u32 = 4096u32
+/// A popup is open that closes when the user presses outside it: see `EV_PRESS_OUTSIDE`.
+pub const FLAG_POPUP: u32 = 8192u32
+/// The Tab key of this step went past the last control, or Shift+Tab past the first. Nothing in
+/// Blood has focus anymore, and the host can move on to its own controls.
+pub const FLAG_TAB_OUT: u32 = 16384u32
+
+/// A step's event kind next to `ui.engine.EV_*`: the user pressed something of the host's.
+pub const EV_PRESS_OUTSIDE: u32 = 512u32
+/// Sent with `ui.engine.EV_FOCUS` as `a`: the Tab key brought focus here, so it goes to the first
+/// control, or with Shift to the last.
+pub const FOCUS_FIRST: i32 = 1
+pub const FOCUS_LAST: i32 = 2
 
 // Pointer cursor discriminants (`header[21]`), matching `ui.PointerCursor.raw()`.
 pub const CURSOR_DEFAULT: u32 = 0u32
@@ -38,6 +52,15 @@ pub const PIXEL_FMT_RGBA8: u32 = 2u32
 pub const TIER_VECTOR_POD: u32 = 0u32
 pub const TIER_GPU_PIXELS: u32 = 1u32
 
+// `blood_bridge_dispatch_rpc` results at or above `RPC_STATUS_MIN` are failures, not lengths.
+pub const RPC_STATUS_MIN: u32 = 0xFFFFFF00u32
+/// The module has no operation with this number.
+pub const RPC_UNKNOWN_OP: u32 = 0xFFFFFFFFu32
+/// The request bytes do not decode; the model is unchanged.
+pub const RPC_BAD_REQUEST: u32 = 0xFFFFFFFEu32
+/// No live session has this handle on the calling thread.
+pub const RPC_NO_SESSION: u32 = 0xFFFFFFFDu32
+
 // POD plane strides (kept flat scalar arrays for zero-padding FFI reads).
 pub const QUAD_STRIDE_F32: u64 = 23u64
 pub const QUAD_STRIDE_U32: u64 = 2u64   // [flags, kind]
@@ -49,7 +72,9 @@ pub const RUN_STRIDE_F32: u64 = 11u64
 pub const RUN_STRIDE_U32: u64 = 4u64    // [byte_off, byte_len, rgba_u32, (face<<8)|align]
 pub const CLIP_STRIDE_F32: u64 = 8u64   // [x, y, w, h, tl, tr, br, bl]
 pub const A11Y_STRIDE_F32: u64 = 4u64   // [x, y, w, h]
-pub const A11Y_STRIDE_U32: u64 = 6u64   // [label_at, label_len, value_at, value_len, role, flags]
+pub const A11Y_STRIDE_U32: u64 = 12u64  // [label_at, label_len, value_at, value_len, role, flags, id_lo, id_hi, parent_lo, parent_hi, pos_in_set, set_size]
+/// Added to `ui.CHECKED`, `ui.EXPANDED`, and so on in `flags`: the node takes clicks.
+pub const A11Y_CLICKABLE: u32 = 256u32
 pub const SLOT_STRIDE_F32: u64 = 12u64  // [x, y, w, h, tl, tr, br, bl, clip_x, clip_y, clip_w, clip_h]
 pub const SLOT_STRIDE_U32: u64 = 2u64   // [slot_id, flags]
 pub const EVENT_STRIDE_U32: u64 = 4u64  // [tag, action_id, payload_off, payload_len]
@@ -92,6 +117,8 @@ pub struct BridgeHeader {
     pub focus_value_len: u32 = 0u32
     pub frame_seq: u32 = 0u32
     pub pixel_seq: u32 = 0u32
+    /// Events lost since the session opened because the outbox was full.
+    pub events_dropped: u32 = 0u32
 }
 
 /// Serialize `h` into the first `HEADER_WORDS` (48) `u32` slots of `out`.
@@ -138,7 +165,8 @@ pub fn write_header(h: BridgeHeader, mut out: [u32]) -> u32 {
     out[37u64] = h.focus_value_len
     out[38u64] = h.frame_seq
     out[39u64] = h.pixel_seq
-    for i in 40..HEADER_WORDS {
+    out[40u64] = h.events_dropped
+    for i in 41..HEADER_WORDS {
         out[i] = 0u32
     }
     1u32
@@ -152,13 +180,16 @@ pub fn finite_or_zero(v: f32) -> f32 {
     if v == v && v >= -1e9 && v <= 1e9 { v } else { 0.0 }
 }
 
+/// A clip as hosts read it: all zeros for no clip. Blood hides what has a clip without area, so
+/// such a clip becomes one that is far from everything.
 pub fn sanitize_clip(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
-    if x == x && y == y && w == w && h == h
-        && w > 0.0 && h > 0.0 && w <= 1e6 && h <= 1e6
-        && x >= -1e6 && x <= 1e6 && y >= -1e6 && y <= 1e6
-    {
+    let known = x == x && y == y && w == w && h == h
+        && w <= 1e6 && h <= 1e6 && x >= -1e6 && x <= 1e6 && y >= -1e6 && y <= 1e6
+    if !known || (x == 0.0 && y == 0.0 && w == 0.0 && h == 0.0) {
+        [0.0, 0.0, 0.0, 0.0]
+    } else if w > 0.0 && h > 0.0 {
         [x, y, w, h]
     } else {
-        [0.0, 0.0, 0.0, 0.0]
+        [-1e6, -1e6, 1.0, 1.0]
     }
 }

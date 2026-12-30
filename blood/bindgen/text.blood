@@ -67,15 +67,30 @@ priv fn is_unicode_space(c: u32) -> bool {
         || c == 0x3000u32
 }
 
-/// Trim `doc` and collapse every whitespace run (including newlines) to one space, so a
-/// schema doc always fits a single `///` line.
+/// Invisible marks that reorder the text around them. rustc refuses source that has one.
+priv fn is_bidi_control(c: u32) -> bool {
+    (c >= 0x202Au32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32)
+}
+
+/// The low `digits` hex digits of `v`.
+pub fn hex(v: u64, digits: u64) -> str {
+    let out = ""
+    for i in 0u64..digits {
+        let d = (v >> ((digits - 1 - i) * 4u64)) & 15u64
+        out.push("0123456789abcdef"[d..d + 1])
+    }
+    out
+}
+
+/// Trim `doc`, drop marks that reorder text, and collapse every whitespace run (including
+/// newlines) to one space, so a schema doc always fits a single `///` line.
 pub fn normalize_doc(doc: str) -> str {
     let out = ""
     let gap = false
     for c in doc.chars() {
         if is_unicode_space(c) {
             gap = true
-        } else {
+        } else if !is_bidi_control(c) {
             if gap && !out.is_empty() { out.push(" ") }
             gap = false
             std.text.push_scalar(mut out, c)
@@ -89,9 +104,39 @@ pub fn or_else(text: str, fallback: str) -> str {
     if text.is_empty() { fallback.clone() } else { text.clone() }
 }
 
-/// Double-quoted literal valid in both Blood and Rust for printable text.
-pub fn quote(text: str) -> str {
-    std.json.encode<str>(text)
+priv fn quote_with(text: str, dollar: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            34u32 => { out.push("\\\"") }
+            92u32 => { out.push("\\\\") }
+            10u32 => { out.push("\\n") }
+            13u32 => { out.push("\\r") }
+            9u32 => { out.push("\\t") }
+            36u32 => { out.push(dollar) }
+            _ => {
+                if c < 32u32 || c == 127u32 || is_bidi_control(c) {
+                    out.push("\\u{")
+                    out.push(hex(c.to_u64(), if c < 256u32 { 2 } else { 4 }))
+                    out.push("}")
+                } else {
+                    std.text.push_scalar(mut out, c)
+                }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Rust string literal for `text`.
+pub fn quote_rust(text: str) -> str {
+    quote_with(text, "$$")
+}
+
+/// Blood string literal for `text`. `$` starts an interpolation in Blood, and `$$` is a dollar.
+pub fn quote_blood(text: str) -> str {
+    quote_with(text, "$$$$")
 }
 
 /// Shortest round-trip float literal, always with a `.` or exponent. Exponents carry a sign

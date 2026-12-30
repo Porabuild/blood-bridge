@@ -56,11 +56,24 @@ test "invalid schemas are refused with a message that names the problem" {
     assert refusal("\"rpcs\": [{\"name\": \"New\", \"op\": 1}]", .None).contains("reserved RPC")
     assert refusal("\"rpcs\": [{\"name\": \"A\", \"op\": 0}]", .None).contains("got 0")
     assert refusal("\"events\": [{\"name\": \"A\", \"tag\": 1}, {\"name\": \"B\", \"tag\": 1}]", .None).contains("collides")
+    let twice = "{\"name\": \"action_id\", \"type\": \"u32\", \"required\": true}, {\"name\": \"field_action_id\", \"type\": \"u32\", \"required\": true}"
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"fields\": [$twice]}]", .None).contains("same parameter")
+    assert refusal("\"records\": [{\"name\": \"std\", \"fields\": [{\"name\": \"a\", \"type\": \"u8\"}]}]", .None).contains("collision")
+    let _ = parse_schema("{$HEAD, \"widgets\": [{\"name\": \"Map\", \"tag\": 10}]}", .None)?
     assert refusal("\"enums\": [{\"name\": \"E\", \"variants\": []}]", .None).contains("at least one variant")
     assert refusal("\"records\": [{\"name\": \"R\", \"fields\": []}]", .None).contains("at least one field")
+    // `fn move` and a second `Unknown` variant would not compile.
+    assert refusal("\"rpcs\": [{\"name\": \"Move\", \"op\": 1}]", .None).contains("reserved RPC")
+    assert refusal("\"events\": [{\"name\": \"Unknown\", \"tag\": 1}]", .None).contains("reserved")
+    assert refusal("\"records\": [{\"name\": \"Vec\", \"fields\": [{\"name\": \"a\", \"type\": \"u8\"}]}]", .None).contains("collision")
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"fields\": [{\"name\": \"key\", \"type\": \"str\"}, {\"name\": \"with_key\", \"type\": \"str\"}]}]", .None).contains("same setter")
+    assert refusal("\"rpcs\": [{\"name\": \"A\", \"op\": 1, \"read_only\": true, \"background\": true}]", .None).contains("background")
     // A widget and an enum cannot share a name in the Rust facade.
     assert refusal("\"enums\": [{\"name\": \"E\", \"variants\": [{\"name\": \"A\"}]}], \"widgets\": [{\"name\": \"E\", \"tag\": 10}]", .None).contains("collision")
     assert refusal("\"records\": [{\"name\": \"R\", \"fields\": [{\"name\": \"next\", \"type\": \"option<S>\"}]}, {\"name\": \"S\", \"fields\": [{\"name\": \"back\", \"type\": \"vec<R>\"}]}]", .None).contains("Recursive record cycle")
+    assert refusal("\"enums\": [{\"name\": \"E\", \"variants\": [{\"name\": \"_\"}]}]", .None).contains("Invalid identifier")
+    assert refusal("\"records\": [{\"name\": \"ui\", \"fields\": [{\"name\": \"a\", \"type\": \"u8\"}]}]", .None).contains("collision")
+    assert refusal("\"module\": {\"model\": \"M\", \"msg\": \"S\", \"draw\": \"d\", \"update\": \"u\", \"session\": \"S\"}", .None).contains("module.session")
     let empty = BloodMap {}
     assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"blood_fn\": \"m.b\"}]", .Some(empty)).contains("missing from blood --json map")
     let not_fn = parse_map("{\"sigs\": [{\"name\": \"m.b\", \"kind\": \"struct\", \"visibility\": \"pub\"}]}")?
@@ -80,8 +93,68 @@ test "invalid fields and defaults are refused" {
     assert field_refusal("{\"name\": \"a\", \"type\": \"i32\", \"default\": -2147483649}").contains("in range")
     assert field_refusal("{\"name\": \"a\", \"type\": \"bool\", \"default\": 1}").contains("must be boolean")
     assert field_refusal("{\"name\": \"a\", \"type\": \"f32\", \"default\": \"1\"}").contains("finite number")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"f32\", \"default\": 1e39}").contains("in range")
+    assert field_refusal("{\"name\": \"recur\", \"type\": \"bool\"}").contains("Reserved")
     assert field_refusal("{\"name\": \"a\", \"type\": \"bytes\", \"default\": \"x\"}").contains("not supported")
     assert field_refusal("{\"name\": \"a\", \"type\": \"vec<u8>\", \"default\": 1}").contains("composite")
+}
+
+test "string literals escape what each language treats specially" {
+    assert quote_rust("a$$b\n\u{1}\"") == "\"a$$b\\n\\u{01}\\\"\""
+    assert quote_blood("a$$b") == "\"a$$$$b\""
+    assert quote_rust("a\u{202e}b") == "\"a\\u{202e}b\""
+    assert normalize_doc(" a\u{202e}\n b ") == "a b"
+}
+
+priv fn fingerprint_of(body: str) -> str fails { BindgenError } {
+    fingerprint(parse_schema("{$HEAD, $body}", .None)?)
+}
+
+test "the fingerprint follows the wire format, not docs, defaults, or the module block" {
+    let base = fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1}]")?
+    assert base == fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1, \"doc\": \"Hi.\"}]")?
+    assert base != fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 2}]")?
+    assert base != fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1, \"request\": [{\"name\": \"a\", \"type\": \"u8\"}]}]")?
+    assert base != fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1, \"background\": true}]")?
+    let module = "\"module\": {\"model\": \"M\", \"msg\": \"Msg\", \"draw\": \"draw\", \"update\": \"update\"}"
+    assert base == fingerprint_of("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1}], $module")?
+
+    // Every type, order, and number counts.
+    let (a, b) = ("{\"name\": \"a\", \"type\": \"u8\"}", "{\"name\": \"b\", \"type\": \"str\"}")
+    let seen: Set<str> = Set.new<str>()
+    for f in ["$a, $b", "$b, $a", "{\"name\": \"a\", \"type\": \"u16\"}, $b"] {
+        assert seen.insert(fingerprint_of("\"records\": [{\"name\": \"R\", \"fields\": [$f]}]")?)
+        for tag in ["20", "21"] {
+            assert seen.insert(fingerprint_of("\"events\": [{\"name\": \"R\", \"tag\": $tag, \"fields\": [$f]}]")?)
+            assert seen.insert(fingerprint_of("\"widgets\": [{\"name\": \"R\", \"tag\": $tag, \"fields\": [$f]}]")?)
+        }
+    }
+    for v in ["1", "2"] {
+        assert seen.insert(fingerprint_of("\"enums\": [{\"name\": \"E\", \"variants\": [{\"name\": \"A\", \"tag\": 0}, {\"name\": \"B\", \"tag\": $v}]}]")?)
+    }
+    let plain = fingerprint_of("\"records\": [{\"name\": \"R\", \"fields\": [{\"name\": \"a\", \"type\": \"u8\"}]}]")?
+    assert plain == fingerprint_of("\"records\": [{\"name\": \"R\", \"fields\": [{\"name\": \"a\", \"type\": \"u8\", \"default\": 3}]}]")?
+}
+
+test "names from the schema stay on their line in the generated code" {
+    let widget = "{\"name\": \"Btn\", \"tag\": 10, \"blood_fn\": \"m.b\\nx\", \"blood_file\": \"b.blood\\nx\"}"
+    let s = parse_schema("{\"schema_version\": 1, \"package\": \"p\\nx\", \"blood_namespace\": \"n\", \"widgets\": [$widget]}", .None)?
+    assert s.package == "p x"
+    assert s.widgets[0].blood_fn == "m.b x"
+    assert s.widgets[0].blood_file == "b.blood x"
+}
+
+priv fn background_signature(name: str) -> str fails { BindgenError } {
+    let text = generate_rust(parse_schema("{$HEAD, \"rpcs\": [{\"name\": \"$name\", \"op\": 1, \"background\": true}]}", .None)?)
+    let from = text.find("    ) -> Result<blood_bridge::BackgroundCall") ?? text.find("    ) -> Result<\n") ?? 0
+    let rest = text[from..text.len()]
+    rest[0..(rest.find("        self.session") ?? 0)].clone()
+}
+
+test "a background call of any name length is laid out as rustfmt does" {
+    assert background_signature("LoadRows")? == "    ) -> Result<blood_bridge::BackgroundCall<LoadRowsReply>, blood_bridge::BridgeError> {\n"
+    assert background_signature("LoadRowsFromTheDatabase")? == "    ) -> Result<blood_bridge::BackgroundCall<LoadRowsFromTheDatabaseReply>, blood_bridge::BridgeError>\n    {\n"
+    assert background_signature("LoadRowsFromTheOtherDatabase")? == "    ) -> Result<\n        blood_bridge::BackgroundCall<LoadRowsFromTheOtherDatabaseReply>,\n        blood_bridge::BridgeError,\n    > {\n"
 }
 
 priv const DEMO: str = "{\"package\": \"demo\", \"blood_namespace\": \"demo\", \"rpcs\": [{\"name\": \"Ping\", \"op\": 1}]}"
@@ -181,7 +254,8 @@ test "--exports-out needs a module block and takes part in --check" {
         std.sys.write_text("/w/s.json", "{$HEAD, $module}")?
         assert run(args) == 0u8
         let text = std.sys.Fs.read_text("/w/e.blood")?
-        assert text.split("@export(").len() == 24
+        assert text.split("@export(").len() == 26
+        assert !text.contains("blood_bridge_run_background")
         assert !text.contains("std.sys.Host")
         args.push("--check")
         assert run(args) == 0u8

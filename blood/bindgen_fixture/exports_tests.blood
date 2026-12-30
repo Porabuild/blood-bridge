@@ -4,6 +4,7 @@ namespace bindgen_fixture
 
 priv const EVENTS: u64 = 11
 priv const FRAME_SLOTS: u64 = 8
+priv const EVENTS_DROPPED: u64 = 40
 
 priv fn payload(dark: bool, seed: u32) -> Vec<u8> {
     let w = blood_bridge.BinWriter.new()
@@ -58,7 +59,7 @@ test "typed RPCs redraw once, and read-only RPCs only refresh the header" {
 
     let w = blood_bridge.BinWriter.new()
     SetFilterRequest { query: "abc", limit: .Some(5) }.encode(mut w)
-    let n = blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
+    let n = blood_bridge_dispatch_rpc(h, 2000000, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
     let .Some(reply) = decode_set_filter_reply(rep[0..n.to_u64()]) else { assert false; return }
     assert reply.total == 5 && reply.matched == 3
     assert peek(h, { s => s.model.steps }) == 2
@@ -69,18 +70,76 @@ test "typed RPCs redraw once, and read-only RPCs only refresh the header" {
     let bytes = [0u8; 256]
     assert blood_bridge_drain_events(h, mut ev, mut bytes) == 1
     let none: [u8; 0] = []
-    let m = blood_bridge_dispatch_rpc(h, RPC_PING, none, mut rep, mut hdr)
+    let m = blood_bridge_dispatch_rpc(h, 2000000, RPC_PING, none, mut rep, mut hdr)
     let .Some(pong) = decode_ping_reply(rep[0..m.to_u64()]) else { assert false; return }
     assert pong.limits.port == 7
     assert hdr[EVENTS] == 0
     assert peek(h, { s => s.model.steps }) == 2
 
-    // Malformed requests leave the model alone.
+    // Malformed requests leave the model alone and say so.
     let junk: [u8; 1] = [1u8]
-    assert blood_bridge_dispatch_rpc(h, RPC_PING, junk, mut rep, mut hdr) == 0
-    assert blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, junk, mut rep, mut hdr) == 0
+    assert blood_bridge_dispatch_rpc(h, 2000000, RPC_PING, junk, mut rep, mut hdr) == blood_bridge.RPC_BAD_REQUEST
+    assert blood_bridge_dispatch_rpc(h, 2000000, RPC_SET_FILTER, junk, mut rep, mut hdr) == blood_bridge.RPC_BAD_REQUEST
     assert peek(h, { s => s.model.steps }) == 2
     assert blood_bridge_destroy(h)
+    assert blood_bridge_dispatch_rpc(h, 2000000, RPC_PING, none, mut rep, mut hdr) == blood_bridge.RPC_NO_SESSION
+}
+
+test "a reply that does not fit is kept, so the operation runs once" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    let w = blood_bridge.BinWriter.new()
+    w.write_u32(20)
+    let short = [9u8; 4]
+    assert blood_bridge_dispatch_rpc(h, 2000000, OP_FILL, w.bytes, mut short, mut hdr) == 20
+    assert short[0] == 9
+    assert blood_bridge_read_reply(h, mut short) == 20
+    let full = [9u8; 32]
+    assert blood_bridge_read_reply(h, mut full) == 20
+    assert full[19] == 19 && full[20] == 9
+    assert blood_bridge_read_reply(h, mut full) == 0
+    assert peek(h, { s => s.model.taps }) == 1
+    assert blood_bridge_destroy(h)
+}
+
+test "events past the outbox limit are counted in the header" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    let rep = [0u8; 8]
+    let w = blood_bridge.BinWriter.new()
+    w.write_u32(blood_bridge.MAX_OUTBOX_ITEMS.to_u32() + 3)
+    assert blood_bridge_dispatch_rpc(h, 2000000, OP_FLOOD, w.bytes, mut rep, mut hdr) == 0
+    assert hdr[EVENTS] == blood_bridge.MAX_OUTBOX_ITEMS.to_u32()
+    assert hdr[EVENTS_DROPPED] == 3
+    assert blood_bridge_destroy(h)
+}
+
+test "background RPCs run without a session and are applied to one" {
+    let w = blood_bridge.BinWriter.new()
+    LoadRowsRequest { count: 3 }.encode(mut w)
+    let status = [0u32; 1]
+    let job = blood_bridge_run_background(RPC_LOAD_ROWS, w.bytes, mut status)
+    assert job != 0
+    let none: [u8; 0] = []
+    let n = blood_bridge_background_reply(job, mut none)
+    let rep = [0u8; 64]
+    assert n > 0 && blood_bridge_background_reply(job, mut rep) == n
+    assert blood_bridge_background_reply(job, mut rep) == blood_bridge.RPC_NO_SESSION
+    let .Some(reply) = decode_load_rows_reply(rep[0..n.to_u64()]) else { assert false; return }
+    assert reply.rows.len() == 3 && reply.rows[2] == "row 2"
+
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    assert blood_bridge_dispatch_rpc(h, 2000000, RPC_LOAD_ROWS, rep[0..n.to_u64()], mut none, mut hdr) == 0
+    assert hdr[EVENTS] == 1
+    assert peek(h, { s => if s.model.query == "3 rows" { 1u32 } else { 0u32 } }) == 1
+    assert blood_bridge_destroy(h)
+
+    // Only background operations, with a request that decodes, run without a session.
+    assert blood_bridge_run_background(RPC_PING, none, mut status) == 0
+    assert status[0] == blood_bridge.RPC_UNKNOWN_OP
+    assert blood_bridge_run_background(RPC_LOAD_ROWS, none, mut status) == 0
+    assert status[0] == blood_bridge.RPC_BAD_REQUEST
 }
 
 test "the rpc hook gets only the operations no typed RPC claims" {
@@ -102,22 +161,21 @@ test "the rpc hook gets only the operations no typed RPC claims" {
     let none: [u8; 0] = []
     w.write_bytes(none)
     // `.Changed` redraws: the committed node shows up as a slot in the same reply's header.
-    assert blood_bridge_dispatch_rpc(h, blood_bridge.OP_COMMIT_TREE, w.bytes, mut rep, mut hdr) == 4
+    assert blood_bridge_dispatch_rpc(h, 2000000, blood_bridge.OP_COMMIT_TREE, w.bytes, mut rep, mut hdr) == 4
     assert rep[0] == 1
     assert hdr[FRAME_SLOTS] == 1
 
     // `.ReadOnly` does not step.
-    assert blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut rep, mut hdr) == 4
+    assert blood_bridge_dispatch_rpc(h, 2000000, OP_COUNT_STEPS, none, mut rep, mut hdr) == 4
     assert rep[0] == 2
     assert peek(h, { s => s.model.steps }) == 2
 
     // A short buffer reports the needed length and is left alone.
     let short = [9u8; 2]
-    assert blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut short, mut hdr) == 4
+    assert blood_bridge_dispatch_rpc(h, 2000000, OP_COUNT_STEPS, none, mut short, mut hdr) == 4
     assert short[0] == 9
-    // `.Unhandled`, for an unknown operation and for a malformed tree.
-    assert blood_bridge_dispatch_rpc(h, 0x999, none, mut rep, mut hdr) == 0
-    assert blood_bridge_dispatch_rpc(h, blood_bridge.OP_COMMIT_TREE, none, mut rep, mut hdr) == 0
+    assert blood_bridge_dispatch_rpc(h, 2000000, 0x999, none, mut rep, mut hdr) == blood_bridge.RPC_UNKNOWN_OP
+    assert blood_bridge_dispatch_rpc(h, 2000000, blood_bridge.OP_COMMIT_TREE, none, mut rep, mut hdr) == blood_bridge.RPC_BAD_REQUEST
     assert peek(h, { s => s.model.steps }) == 2
     assert blood_bridge_destroy(h)
 }
@@ -130,10 +188,10 @@ test "handlers and hooks reach the services listed in module.provide" {
     assert blood_bridge_configure(h, 0, 1.0, blood_bridge.TIER_VECTOR_POD, none)
     let _ = blood_bridge_step(h, 1000000, 0, 0, 0, 0, mut hdr)
     let _ = blood_bridge_edit(h, 12345, 2000000, 0, 0, 0, 0, none, mut hdr)
-    let _ = blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut rep, mut hdr)
+    let _ = blood_bridge_dispatch_rpc(h, 2000000, OP_COUNT_STEPS, none, mut rep, mut hdr)
     let w = blood_bridge.BinWriter.new()
     SetFilterRequest {}.encode(mut w)
-    let _ = blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
+    let _ = blood_bridge_dispatch_rpc(h, 2000000, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
     assert peek(h, { s => s.model.clocks }) == 63
     assert blood_bridge_destroy(h)
 }

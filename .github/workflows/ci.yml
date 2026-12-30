@@ -65,7 +65,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-19 llvm-19 lld-19 libvulkan1 mesa-vulkan-drivers pkg-config \
-            libx11-dev libxkbcommon-dev libwayland-dev libssl-dev
+            libx11-dev libxkbcommon-dev libwayland-dev libssl-dev \
+            libasound2-dev libfontconfig1-dev libx11-xcb-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: blood-bridge-live-${{ runner.os }}
       - name: Install verified Blood 0.0.25 compiler
         run: python scripts/ci/setup_blood.py --with-wgpu
       - name: Check, lint, test, verify generated code, and run live Rust host (Unix)
@@ -86,12 +91,17 @@ jobs:
           "${RUNNER_TEMP}/bindgen/blood-bindgen" generate --check --schema blood/bindgen_fixture/schema.json --map blood/bindgen_fixture/map.json --blood-out blood/bindgen_fixture/protocol_gen.blood --exports-out blood/bindgen_fixture/exports_gen.blood --rust-out blood/bindgen_fixture/protocol_gen.rs
           tar -czf "${RUNNER_TEMP}/release-bindgen/blood-bindgen-${{ matrix.slug }}.tar.gz" -C "${RUNNER_TEMP}/bindgen" blood-bindgen
           blood build counter_demo --emit cdylib --release \
-            --emit-header "${RUNNER_TEMP}/release-header/blood_bridge.h" \
             --rt-prefix blood_bridge \
             -o "${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}"
           COUNTER_BRIDGE_LIB="${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}" \
             cargo run -p blood-bridge-counter-example --locked
           cargo run -p blood-bridge-counter-example --features live --locked
+          # The fixture has every export, also the ones for background calls.
+          blood build bindgen_fixture --emit cdylib --release --rt-prefix blood_bridge \
+            --emit-header "${RUNNER_TEMP}/release-header/blood_bridge.h" \
+            -o "${RUNNER_TEMP}/libbindgen_fixture.${{ matrix.ext }}"
+          BLOOD_BRIDGE_FIXTURE_LIB="${RUNNER_TEMP}/libbindgen_fixture.${{ matrix.ext }}" \
+            cargo test -p blood-bridge -p blood-bridge-gpui -p blood-bridge-rune --test live --locked -- --test-threads=2
           git diff --exit-code
           # BLOOD_DB is this repository's store; the new project gets its own.
           unset BLOOD_DB
@@ -124,6 +134,10 @@ jobs:
           cargo run -p blood-bridge-counter-example --locked || exit /b 1
           set "COUNTER_BRIDGE_LIB="
           cargo run -p blood-bridge-counter-example --features live --locked || exit /b 1
+          blood build bindgen_fixture --emit cdylib --release --rt-prefix blood_bridge -o "%RUNNER_TEMP%\bindgen_fixture.dll" || exit /b 1
+          set "BLOOD_BRIDGE_FIXTURE_LIB=%RUNNER_TEMP%\bindgen_fixture.dll"
+          cargo test -p blood-bridge -p blood-bridge-gpui -p blood-bridge-rune --test live --locked -- --test-threads=2 || exit /b 1
+          set "BLOOD_BRIDGE_FIXTURE_LIB="
           git diff --exit-code || exit /b 1
           set "BLOOD_DB="
           "%RUNNER_TEMP%\bindgen\blood-bindgen.exe" init "%RUNNER_TEMP%\my_app" --git-url "https://github.com/%GITHUB_REPOSITORY%.git" --git-rev "%HEAD_SHA%" || exit /b 1

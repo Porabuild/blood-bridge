@@ -46,7 +46,7 @@ priv fn rust_default(s: BridgeSchema, f: FieldDef) -> str {
             .F32 | .F64 => float_digits(f.default)
             .Str => {
                 if f.default is .Str { value } {
-                    if !value.is_empty() { return "${quote(value)}.to_owned()" }
+                    if !value.is_empty() { return "${quote_rust(value)}.to_owned()" }
                 }
                 "String::new()"
             }
@@ -196,14 +196,14 @@ priv fn push_rust_struct(mut out: Vec<str>, s: BridgeSchema, name: str, fields: 
     out.push("")
     out.push("    /// Decode from a little-endian [`blood_bridge::BinReader`].")
     out.push("    #[must_use]")
-    out.push("    pub fn decode(bin_r: &mut blood_bridge::BinReader<'_>) -> Option<Self> {")
+    out.push("    pub fn decode(__bg_r: &mut blood_bridge::BinReader<'_>) -> Option<Self> {")
     if fields.is_empty() {
-        out.push("        let _ = bin_r;")
+        out.push("        let _ = __bg_r;")
         out.push("        Some(Self {})")
     } else {
         let names: Vec<str> = []
         for f in fields {
-            let expr = rust_decode_expr(f.ty, "bin_r", 0)
+            let expr = rust_decode_expr(f.ty, "__bg_r", 0)
             let one = "        let ${f.name} = $expr?;"
             if one.len() <= MAX_WIDTH {
                 out.push(move one)
@@ -227,9 +227,9 @@ priv fn push_rust_struct(mut out: Vec<str>, s: BridgeSchema, name: str, fields: 
     out.push("    /// Decode directly from a complete byte slice (rejecting trailing bytes).")
     out.push("    #[must_use]")
     out.push("    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {")
-    out.push("        let mut bin_r = blood_bridge::BinReader::new(bytes);")
-    out.push("        let out = Self::decode(&mut bin_r)?;")
-    out.push("        bin_r.is_eof().then_some(out)")
+    out.push("        let mut __bg_r = blood_bridge::BinReader::new(bytes);")
+    out.push("        let out = Self::decode(&mut __bg_r)?;")
+    out.push("        __bg_r.is_eof().then_some(out)")
     out.push("    }")
     out.push("}")
     out.push("")
@@ -265,7 +265,8 @@ priv fn push_rust_enum(mut out: Vec<str>, e: EnumDef) {
     out.push("")
 }
 
-priv fn builder_param(field: str) -> str {
+/// What a required field is called among the parameters of a builder's `new`.
+pub fn builder_param(field: str) -> str {
     if field == "action_id" || field == "props" { "field_$field" } else { field.clone() }
 }
 
@@ -407,6 +408,49 @@ priv fn push_rust_builder(mut out: Vec<str>, w: WidgetDef) {
     out.push("")
 }
 
+priv fn push_rust_background(mut out: Vec<str>, r: RpcDef) {
+    let name = to_snake_case(r.name)
+    let call = "blood_bridge::BackgroundCall<${r.name}Reply>"
+    out.push("    /// ${or_else(r.doc, "Invoke RPC `${r.name}`.")}")
+    out.push("    ///")
+    out.push("    /// Runs on a worker thread and calls `on_done` there when it ends. Then pass the")
+    out.push("    /// returned call to [`Self::finish_$name`] on this session's thread.")
+    out.push("    pub fn start_$name(")
+    out.push("        &mut self,")
+    out.push("        req: &${r.name}Request,")
+    out.push("        on_done: impl FnOnce() + Send + 'static,")
+    // The three ways rustfmt lays this out. Its limits here are not quite `MAX_WIDTH`.
+    let result = "    ) -> Result<$call, blood_bridge::BridgeError>"
+    if result.len() + 6 <= MAX_WIDTH {
+        out.push("$result {")
+    } else if result.len() <= MAX_WIDTH + 2 {
+        out.push(move result)
+        out.push("    {")
+    } else {
+        out.push("    ) -> Result<")
+        out.push("        $call,")
+        out.push("        blood_bridge::BridgeError,")
+        out.push("    > {")
+    }
+    out.push("        self.session.expect_schema(SCHEMA_FINGERPRINT)?;")
+    out.push("        let op = RPC_${to_screaming_snake(r.name)};")
+    out.push("        self.session.start_background(op, req.to_bytes(), on_done)")
+    out.push("    }")
+    out.push("")
+    out.push("    /// Apply a finished [`Self::start_$name`] call to the module and return its reply.")
+    out.push("    /// Waits for the call if it is still running.")
+    out.push("    pub fn finish_$name(")
+    out.push("        &mut self,")
+    out.push("        call: $call,")
+    out.push("    ) -> Result<${r.name}Reply, blood_bridge::BridgeError> {")
+    out.push("        self.session.expect_schema(SCHEMA_FINGERPRINT)?;")
+    out.push("        let op = RPC_${to_screaming_snake(r.name)};")
+    out.push("        let reply_bytes = self.session.finish_background(call)?;")
+    out.push("        let err = blood_bridge::BridgeError::MalformedReply { op };")
+    out.push("        ${r.name}Reply::from_bytes(&reply_bytes).ok_or(err)")
+    out.push("    }")
+}
+
 priv fn push_rust_client(mut out: Vec<str>, rpcs: Vec<RpcDef>) {
     out.push("/// Typed Mode A RPC client helpers bound to a [`blood_bridge::BridgeSession`].")
     out.push("pub struct RpcClient<'a> {")
@@ -420,6 +464,10 @@ priv fn push_rust_client(mut out: Vec<str>, rpcs: Vec<RpcDef>) {
     out.push("    }")
     for r in rpcs {
         out.push("")
+        if r.background {
+            push_rust_background(mut out, r)
+            continue
+        }
         out.push("    /// ${or_else(r.doc, "Invoke RPC `${r.name}`.")}")
         let name = to_snake_case(r.name)
         let result = "Result<${r.name}Reply, blood_bridge::BridgeError>"
@@ -432,6 +480,7 @@ priv fn push_rust_client(mut out: Vec<str>, rpcs: Vec<RpcDef>) {
             out.push("        req: &${r.name}Request,")
             out.push("    ) -> $result {")
         }
+        out.push("        self.session.expect_schema(SCHEMA_FINGERPRINT)?;")
         out.push("        let op = RPC_${to_screaming_snake(r.name)};")
         out.push("        let req_bytes = req.to_bytes();")
         out.push("        let reply_bytes = self.session.rpc(op, &req_bytes)?;")
@@ -494,11 +543,11 @@ priv fn push_rust_catalog(mut out: Vec<str>, widgets: Vec<WidgetDef>) {
     out.push("pub const WIDGET_CATALOG: &[WidgetMeta] = &[")
     for w in widgets {
         out.push("    WidgetMeta {")
-        out.push("        name: ${quote(w.name)},")
+        out.push("        name: ${quote_rust(w.name)},")
         out.push("        tag: KIND_${to_screaming_snake(w.name)},")
-        out.push("        family: ${quote(w.family)},")
-        out.push("        blood_fn: ${quote(w.blood_fn)},")
-        out.push("        blood_file: ${quote(w.blood_file)},")
+        out.push("        family: ${quote_rust(w.family)},")
+        out.push("        blood_fn: ${quote_rust(w.blood_fn)},")
+        out.push("        blood_file: ${quote_rust(w.blood_file)},")
         out.push("        interactive: ${w.interactive},")
         out.push("        container: ${w.container},")
         out.push("        overlay: ${w.overlay},")
@@ -532,6 +581,18 @@ pub fn generate_rust(schema: BridgeSchema) -> str {
     let out: Vec<str> = [
         "// @generated by blood-bindgen. Do not edit manually."
         "//! ${schema.rust_module_doc}"
+        ""
+        "/// Identifies this wire format. A module built from another schema reports a different value."
+        "pub const SCHEMA_FINGERPRINT: u64 = 0x${fingerprint(schema)};"
+        ""
+        "/// Load a module library, refusing one that was built from a different schema."
+        "pub fn load("
+        "    path: impl AsRef<std::path::Path>,"
+        ") -> Result<std::sync::Arc<dyn blood_bridge::BridgeTransport>, blood_bridge::BridgeError> {"
+        "    let transport = blood_bridge::DynamicTransport::load(path)?;"
+        "    blood_bridge::check_schema(&transport, SCHEMA_FINGERPRINT)?;"
+        "    Ok(std::sync::Arc::new(transport))"
+        "}"
         ""
     ]
     if !schema.rpcs.is_empty() {

@@ -21,3 +21,6 @@ dbg_macro = "deny"
 todo = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+
+[dev-dependencies]
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "cd842ba4d8ebfe06e99ce02c7d44a562d170eea7" }

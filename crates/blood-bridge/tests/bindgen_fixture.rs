@@ -4,8 +4,9 @@
 #[path = "../../../blood/bindgen_fixture/protocol_gen.rs"]
 #[expect(
     dead_code,
+    non_camel_case_types,
     unused_imports,
-    reason = "tests use only part of the generated surface"
+    reason = "tests use only part of the generated surface, and one enum has lowercase variants"
 )]
 mod protocol_gen;
 
@@ -75,7 +76,7 @@ fn literal_defaults_keep_their_exact_values() {
         (i32::MIN, 255, 65535)
     );
     assert_eq!((limits.huge, limits.tiny), (1e16, 1e-5));
-    assert_eq!(limits.text, "tab\t \"q\" \\ é🌸");
+    assert_eq!(limits.text, "tab\t \"q\" \\ é🌸 $5 ${x} \u{1}");
 }
 
 #[test]

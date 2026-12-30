@@ -2,9 +2,14 @@
 /// Generated binary bridge protocol for `bindgen_fixture`.
 namespace bindgen_fixture
 
+/// Identifies this wire format. Hosts refuse a module whose fingerprint differs from theirs.
+pub const SCHEMA_FINGERPRINT: u64 = 0x4a41b70f09267d31u64
+
 // Mode A RPC operation tags.
 /// Update backend search filter.
 pub const RPC_SET_FILTER: u32 = 1u32
+/// Build rows off the UI thread.
+pub const RPC_LOAD_ROWS: u32 = 3u32
 /// RPC op Ping.
 pub const RPC_PING: u32 = 2u32
 
@@ -32,9 +37,9 @@ pub enum Emphasis {
 /// Convert `Emphasis` to its wire `u8` tag.
 pub fn Emphasis.to_u8(v: Emphasis) -> u8 {
     match v {
-        .Primary => 0u8
-        .Secondary => 1u8
-        .Danger => 2u8
+        .Primary => 0u8,
+        .Secondary => 1u8,
+        .Danger => 2u8,
     }
 }
 
@@ -44,6 +49,30 @@ pub fn Emphasis.from_u8(tag: u8) -> Option<Emphasis> {
         0u8 => .Some(.Primary)
         1u8 => .Some(.Secondary)
         2u8 => .Some(.Danger)
+        _ => .None
+    }
+}
+
+/// Variants may have any case.
+@derive(Copy)
+pub enum Side {
+    left
+    right
+}
+
+/// Convert `Side` to its wire `u8` tag.
+pub fn Side.to_u8(v: Side) -> u8 {
+    match v {
+        .left => 0u8,
+        .right => 1u8,
+    }
+}
+
+/// Decode `Side` from its wire `u8` tag.
+pub fn Side.from_u8(tag: u8) -> Option<Side> {
+    match tag {
+        0u8 => .Some(.left)
+        1u8 => .Some(.right)
         _ => .None
     }
 }
@@ -151,7 +180,7 @@ pub struct Limits {
     /// Field `tiny`.
     pub tiny: f64 = 1e-05
     /// Field `text`.
-    pub text: str = "tab\t \"q\" \\ é🌸"
+    pub text: str = "tab\t \"q\" \\ é🌸 $$5 $${x} \u{01}"
 }
 
 /// Encode `Limits` into a little-endian `blood_bridge.BinWriter`.
@@ -185,6 +214,185 @@ pub fn Limits.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<Limits
         huge: __bg_f_huge
         tiny: __bg_f_tiny
         text: move __bg_f_text
+    }
+    .Some(move out)
+}
+
+/// Field names that generated code could use for itself.
+pub struct AwkwardNames {
+    /// Field `r`.
+    pub r: Vec<str> = []
+    /// Field `w`.
+    pub w: str = ""
+    /// Field `data`.
+    pub data: Option<u32> = .None
+    /// Field `out`.
+    pub out: Vec<str> = []
+    /// Field `bin_r`.
+    pub bin_r: str = ""
+    /// Field `bin_w`.
+    pub bin_w: Option<u32> = .None
+    /// Field `args`.
+    pub args: Vec<str> = []
+    /// Field `len`.
+    pub len: str = ""
+    /// Field `value`.
+    pub value: Option<u32> = .None
+    /// Field `item`.
+    pub item: Vec<str> = []
+    /// Field `bytes`.
+    pub bytes: str = ""
+    /// Field `tree`.
+    pub tree: Option<u32> = .None
+    /// Field `reader`.
+    pub reader: Vec<str> = []
+    /// Field `writer`.
+    pub writer: str = ""
+}
+
+/// Encode `AwkwardNames` into a little-endian `blood_bridge.BinWriter`.
+pub fn AwkwardNames.encode(v: AwkwardNames, mut w: blood_bridge.BinWriter) {
+    let __bg_n_0 = std.num.min(v.r.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.r[__bg_i_0])
+    }
+    w.write_str(v.w)
+    match v.data {
+        .Some(__bg_opt_0) => {
+            w.write_bool(true)
+            w.write_u32(__bg_opt_0)
+        }
+        .None => { w.write_bool(false) }
+    }
+    let __bg_n_0 = std.num.min(v.out.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.out[__bg_i_0])
+    }
+    w.write_str(v.bin_r)
+    match v.bin_w {
+        .Some(__bg_opt_0) => {
+            w.write_bool(true)
+            w.write_u32(__bg_opt_0)
+        }
+        .None => { w.write_bool(false) }
+    }
+    let __bg_n_0 = std.num.min(v.args.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.args[__bg_i_0])
+    }
+    w.write_str(v.len)
+    match v.value {
+        .Some(__bg_opt_0) => {
+            w.write_bool(true)
+            w.write_u32(__bg_opt_0)
+        }
+        .None => { w.write_bool(false) }
+    }
+    let __bg_n_0 = std.num.min(v.item.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.item[__bg_i_0])
+    }
+    w.write_str(v.bytes)
+    match v.tree {
+        .Some(__bg_opt_0) => {
+            w.write_bool(true)
+            w.write_u32(__bg_opt_0)
+        }
+        .None => { w.write_bool(false) }
+    }
+    let __bg_n_0 = std.num.min(v.reader.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.reader[__bg_i_0])
+    }
+    w.write_str(v.writer)
+}
+
+/// Decode `AwkwardNames` from a `blood_bridge.BinReader` over `data`.
+pub fn AwkwardNames.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<AwkwardNames> {
+    let .Some(__bg_len_0___bg_f_r) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_r.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_r = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_r.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_r.to_u64() {
+        let .Some(__bg_el_0___bg_f_r) = r.read_str(data) else { return .None }
+        __bg_f_r.push(move __bg_el_0___bg_f_r)
+    }
+    let .Some(__bg_f_w) = r.read_str(data) else { return .None }
+    let .Some(__bg_has_0___bg_f_data) = r.read_bool(data) else { return .None }
+    let __bg_f_data: Option<u32> = .None
+    if __bg_has_0___bg_f_data {
+        let .Some(__bg_some_0___bg_f_data) = r.read_u32(data) else { return .None }
+        __bg_f_data = .Some(__bg_some_0___bg_f_data)
+    }
+    let .Some(__bg_len_0___bg_f_out) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_out.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_out = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_out.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_out.to_u64() {
+        let .Some(__bg_el_0___bg_f_out) = r.read_str(data) else { return .None }
+        __bg_f_out.push(move __bg_el_0___bg_f_out)
+    }
+    let .Some(__bg_f_bin_r) = r.read_str(data) else { return .None }
+    let .Some(__bg_has_0___bg_f_bin_w) = r.read_bool(data) else { return .None }
+    let __bg_f_bin_w: Option<u32> = .None
+    if __bg_has_0___bg_f_bin_w {
+        let .Some(__bg_some_0___bg_f_bin_w) = r.read_u32(data) else { return .None }
+        __bg_f_bin_w = .Some(__bg_some_0___bg_f_bin_w)
+    }
+    let .Some(__bg_len_0___bg_f_args) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_args.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_args = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_args.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_args.to_u64() {
+        let .Some(__bg_el_0___bg_f_args) = r.read_str(data) else { return .None }
+        __bg_f_args.push(move __bg_el_0___bg_f_args)
+    }
+    let .Some(__bg_f_len) = r.read_str(data) else { return .None }
+    let .Some(__bg_has_0___bg_f_value) = r.read_bool(data) else { return .None }
+    let __bg_f_value: Option<u32> = .None
+    if __bg_has_0___bg_f_value {
+        let .Some(__bg_some_0___bg_f_value) = r.read_u32(data) else { return .None }
+        __bg_f_value = .Some(__bg_some_0___bg_f_value)
+    }
+    let .Some(__bg_len_0___bg_f_item) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_item.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_item = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_item.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_item.to_u64() {
+        let .Some(__bg_el_0___bg_f_item) = r.read_str(data) else { return .None }
+        __bg_f_item.push(move __bg_el_0___bg_f_item)
+    }
+    let .Some(__bg_f_bytes) = r.read_str(data) else { return .None }
+    let .Some(__bg_has_0___bg_f_tree) = r.read_bool(data) else { return .None }
+    let __bg_f_tree: Option<u32> = .None
+    if __bg_has_0___bg_f_tree {
+        let .Some(__bg_some_0___bg_f_tree) = r.read_u32(data) else { return .None }
+        __bg_f_tree = .Some(__bg_some_0___bg_f_tree)
+    }
+    let .Some(__bg_len_0___bg_f_reader) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_reader.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_reader = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_reader.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_reader.to_u64() {
+        let .Some(__bg_el_0___bg_f_reader) = r.read_str(data) else { return .None }
+        __bg_f_reader.push(move __bg_el_0___bg_f_reader)
+    }
+    let .Some(__bg_f_writer) = r.read_str(data) else { return .None }
+    let out = AwkwardNames {
+        r: move __bg_f_r
+        w: move __bg_f_w
+        data: __bg_f_data
+        out: move __bg_f_out
+        bin_r: move __bg_f_bin_r
+        bin_w: __bg_f_bin_w
+        args: move __bg_f_args
+        len: move __bg_f_len
+        value: __bg_f_value
+        item: move __bg_f_item
+        bytes: move __bg_f_bytes
+        tree: __bg_f_tree
+        reader: move __bg_f_reader
+        writer: move __bg_f_writer
     }
     .Some(move out)
 }
@@ -260,7 +468,7 @@ pub fn SetFilterReply.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Optio
     let .Some(__bg_f_matched) = r.read_u32(data) else { return .None }
     let .Some(__bg_len_0___bg_f_scores) = r.read_u32(data) else { return .None }
     if __bg_len_0___bg_f_scores.to_u64() > r.remaining(data) { return .None }
-    let __bg_f_scores = Vec.with_capacity<f64>(__bg_len_0___bg_f_scores.to_u64())
+    let __bg_f_scores = Vec.with_capacity<f64>(std.num.min(__bg_len_0___bg_f_scores.to_u64(), 1024u64))
     for _ in 0..__bg_len_0___bg_f_scores.to_u64() {
         let .Some(__bg_el_0___bg_f_scores) = r.read_f64(data) else { return .None }
         __bg_f_scores.push(__bg_el_0___bg_f_scores)
@@ -286,10 +494,82 @@ pub fn decode_set_filter_reply(data: [u8]) -> Option<SetFilterReply> {
 pub fn write_set_filter_reply(reply: SetFilterReply, mut out: [u8]) -> u32 {
     let w = blood_bridge.BinWriter.new()
     reply.encode(mut w)
-    let n = w.bytes.len()
-    if n > out.len() { return n.to_u32() }
-    for i in 0..n { out[i] = w.bytes[i] }
-    n.to_u32()
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
+}
+
+/// Request payload for RPC `LoadRows`.
+@derive(Copy)
+pub struct LoadRowsRequest {
+    /// Field `count`.
+    pub count: u32 = 0u32
+}
+
+/// Encode `LoadRowsRequest` into a little-endian `blood_bridge.BinWriter`.
+pub fn LoadRowsRequest.encode(v: LoadRowsRequest, mut w: blood_bridge.BinWriter) {
+    w.write_u32(v.count)
+}
+
+/// Decode `LoadRowsRequest` from a `blood_bridge.BinReader` over `data`.
+pub fn LoadRowsRequest.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<LoadRowsRequest> {
+    let .Some(__bg_f_count) = r.read_u32(data) else { return .None }
+    let out = LoadRowsRequest {
+        count: __bg_f_count
+    }
+    .Some(out)
+}
+
+/// Decode `LoadRowsRequest` from a complete standalone byte slice (rejecting trailing bytes).
+pub fn decode_load_rows_request(data: [u8]) -> Option<LoadRowsRequest> {
+    let r = blood_bridge.BinReader.new()
+    let .Some(out) = LoadRowsRequest.decode(mut r, data) else { return .None }
+    if !r.is_eof(data) { return .None }
+    .Some(out)
+}
+
+/// Reply payload for RPC `LoadRows`.
+pub struct LoadRowsReply {
+    /// Field `rows`.
+    pub rows: Vec<str> = []
+}
+
+/// Encode `LoadRowsReply` into a little-endian `blood_bridge.BinWriter`.
+pub fn LoadRowsReply.encode(v: LoadRowsReply, mut w: blood_bridge.BinWriter) {
+    let __bg_n_0 = std.num.min(v.rows.len(), 0xFFFFFFFFu64)
+    w.write_u32(__bg_n_0.to_u32())
+    for __bg_i_0 in 0..__bg_n_0 {
+        w.write_str(v.rows[__bg_i_0])
+    }
+}
+
+/// Decode `LoadRowsReply` from a `blood_bridge.BinReader` over `data`.
+pub fn LoadRowsReply.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<LoadRowsReply> {
+    let .Some(__bg_len_0___bg_f_rows) = r.read_u32(data) else { return .None }
+    if __bg_len_0___bg_f_rows.to_u64() > r.remaining(data) { return .None }
+    let __bg_f_rows = Vec.with_capacity<str>(std.num.min(__bg_len_0___bg_f_rows.to_u64(), 1024u64))
+    for _ in 0..__bg_len_0___bg_f_rows.to_u64() {
+        let .Some(__bg_el_0___bg_f_rows) = r.read_str(data) else { return .None }
+        __bg_f_rows.push(move __bg_el_0___bg_f_rows)
+    }
+    let out = LoadRowsReply {
+        rows: move __bg_f_rows
+    }
+    .Some(move out)
+}
+
+/// Decode `LoadRowsReply` from a complete standalone byte slice (rejecting trailing bytes).
+pub fn decode_load_rows_reply(data: [u8]) -> Option<LoadRowsReply> {
+    let r = blood_bridge.BinReader.new()
+    let .Some(out) = LoadRowsReply.decode(mut r, data) else { return .None }
+    if !r.is_eof(data) { return .None }
+    .Some(move out)
+}
+
+/// Encode `LoadRowsReply` into a C-ABI reply buffer. Returns the exact required byte length
+/// and writes nothing when `out.len()` is smaller than required.
+pub fn write_load_rows_reply(reply: LoadRowsReply, mut out: [u8]) -> u32 {
+    let w = blood_bridge.BinWriter.new()
+    reply.encode(mut w)
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
 }
 
 /// Request payload for RPC `Ping`.
@@ -351,10 +631,7 @@ pub fn decode_ping_reply(data: [u8]) -> Option<PingReply> {
 pub fn write_ping_reply(reply: PingReply, mut out: [u8]) -> u32 {
     let w = blood_bridge.BinWriter.new()
     reply.encode(mut w)
-    let n = w.bytes.len()
-    if n > out.len() { return n.to_u32() }
-    for i in 0..n { out[i] = w.bytes[i] }
-    n.to_u32()
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
 }
 
 /// Fired when user activates a row.
@@ -519,7 +796,7 @@ pub fn DataGridProps.encode(v: DataGridProps, mut w: blood_bridge.BinWriter) {
 pub fn DataGridProps.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<DataGridProps> {
     let .Some(__bg_len_0___bg_f_columns) = r.read_u32(data) else { return .None }
     if __bg_len_0___bg_f_columns.to_u64() > r.remaining(data) { return .None }
-    let __bg_f_columns = Vec.with_capacity<ColumnSpec>(__bg_len_0___bg_f_columns.to_u64())
+    let __bg_f_columns = Vec.with_capacity<ColumnSpec>(std.num.min(__bg_len_0___bg_f_columns.to_u64(), 1024u64))
     for _ in 0..__bg_len_0___bg_f_columns.to_u64() {
         let .Some(__bg_el_0___bg_f_columns) = ColumnSpec.decode(mut r, data) else { return .None }
         __bg_f_columns.push(move __bg_el_0___bg_f_columns)
@@ -527,11 +804,11 @@ pub fn DataGridProps.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option
     let .Some(__bg_f_columns_len) = r.read_u32(data) else { return .None }
     let .Some(__bg_len_0___bg_f_rows) = r.read_u32(data) else { return .None }
     if __bg_len_0___bg_f_rows.to_u64() > r.remaining(data) { return .None }
-    let __bg_f_rows = Vec.with_capacity<Vec<str>>(__bg_len_0___bg_f_rows.to_u64())
+    let __bg_f_rows = Vec.with_capacity<Vec<str>>(std.num.min(__bg_len_0___bg_f_rows.to_u64(), 1024u64))
     for _ in 0..__bg_len_0___bg_f_rows.to_u64() {
         let .Some(__bg_len_1___bg_el_0___bg_f_rows) = r.read_u32(data) else { return .None }
         if __bg_len_1___bg_el_0___bg_f_rows.to_u64() > r.remaining(data) { return .None }
-        let __bg_el_0___bg_f_rows = Vec.with_capacity<str>(__bg_len_1___bg_el_0___bg_f_rows.to_u64())
+        let __bg_el_0___bg_f_rows = Vec.with_capacity<str>(std.num.min(__bg_len_1___bg_el_0___bg_f_rows.to_u64(), 1024u64))
         for _ in 0..__bg_len_1___bg_el_0___bg_f_rows.to_u64() {
             let .Some(__bg_el_1___bg_el_0___bg_f_rows) = r.read_str(data) else { return .None }
             __bg_el_0___bg_f_rows.push(move __bg_el_1___bg_el_0___bg_f_rows)
@@ -549,7 +826,7 @@ pub fn DataGridProps.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option
     if __bg_has_0___bg_f_tags {
         let .Some(__bg_len_1___bg_some_0___bg_f_tags) = r.read_u32(data) else { return .None }
         if __bg_len_1___bg_some_0___bg_f_tags.to_u64() > r.remaining(data) { return .None }
-        let __bg_some_0___bg_f_tags = Vec.with_capacity<str>(__bg_len_1___bg_some_0___bg_f_tags.to_u64())
+        let __bg_some_0___bg_f_tags = Vec.with_capacity<str>(std.num.min(__bg_len_1___bg_some_0___bg_f_tags.to_u64(), 1024u64))
         for _ in 0..__bg_len_1___bg_some_0___bg_f_tags.to_u64() {
             let .Some(__bg_el_1___bg_some_0___bg_f_tags) = r.read_str(data) else { return .None }
             __bg_some_0___bg_f_tags.push(move __bg_el_1___bg_some_0___bg_f_tags)
