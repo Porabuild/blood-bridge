@@ -355,7 +355,7 @@ pub fn is_copy_struct(s: BridgeSchema, fields: Vec<FieldDef>) -> bool {
 // Validation
 // ---------------------------------------------------------------------------
 
-/// Keywords reserved by Blood 0.0.25 or Rust 2024.
+/// Keywords reserved by Blood 0.0.28 or Rust 2024.
 priv fn is_reserved_word(name: str) -> bool {
     match name {
         "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "catch" => true

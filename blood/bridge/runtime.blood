@@ -459,7 +459,7 @@ priv fn measure_content_bounds<Msg>(s: ui.web.Surface<Msg>) -> (f32, f32) {
     let runs = s.shell.core.fb.runs
     for i in 0..runs.len() {
         let run = runs[i]
-        if (run.align & 0x80u8) != 0u8 { continue }
+        if (run.align & ui.engine.RUN_OVERLAY) != 0u8 { continue }
         let r = std.simd.f32x4.to_array(run.rect)
         let clip = resolve_run_clip(run, s)
         let (ex, ey) = clipped_extent(finite_or_zero(r[0u64]), finite_or_zero(r[1u64]), finite_or_zero(r[2u64]), finite_or_zero(r[3u64]), clip)
@@ -1214,7 +1214,9 @@ pub fn BridgeHost.step_gpu_split<A, Msg: std.Clone + std.Storable>(
 /// Where all scroll views together come to rest. One wheel event moves one of them, or none.
 priv fn scroll_total<Msg>(host: BridgeHost<Msg>) -> f32 {
     let sum = 0.0f32
-    for s in host.surface.win.eph.scroll { sum += s.y.seg.target }
+    for s in host.surface.win.eph.scroll {
+        sum += if s.wheel is .Some(c) { c.target().to_f32() } else { s.y.seg.target }
+    }
     sum
 }
 
@@ -1266,7 +1268,7 @@ priv fn tab_plan<Msg>(host: BridgeHost<Msg>, kind: u32, mods: u32, a: i32) -> Ta
     let w = host.surface.win
     let next = ui.tab_focus(w, shift)
     if !next.is_none() && (w.eph.focus.is_none() || !comes_first(host, next, w.eph.focus, shift)) { return .Stay }
-    if w.control(w.eph.focus) is .Some(p) && ui.engine.is_member_input_handler(w.members, p.target.owner) {
+    if w.control(w.eph.focus) is .Some(p) && ui.engine.member_wants_input(w.members, p.target.owner, ui.InputMask.of(.Key)) {
         return .Ask
     }
     .Leave
@@ -1288,10 +1290,8 @@ priv fn comes_first<Msg>(host: BridgeHost<Msg>, a: ui.Id, b: ui.Id, reverse: boo
 /// The node after the last one that is both declared and shown.
 priv fn shown_end<Msg>(w: ui.Scene<Msg>) -> u64 {
     let decl = w.slab.v.decl
-    let shown = w.slab.shown
     if !decl.has_overlay { return 0u64 }
-    let n = std.num.min<u64>(decl.len(), shown.exiting_from.to_u64())
-    std.num.min<u64>(n, std.num.min<u64>(shown.alpha.len(), std.num.min<u64>(shown.id.len(), shown.presented.len())))
+    std.num.min<u64>(decl.len(), w.slab.shown.live_row_len())
 }
 
 /// Whether something lies over the whole surface and takes all input.
@@ -1908,7 +1908,7 @@ pub fn BridgeHost.read_runs<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut 
         out_f32[fo + 7u64] = clip[3u64]
         out_f32[fo + 8u64] = finite_or_zero(shift[0u64])
         out_f32[fo + 9u64] = finite_or_zero(shift[1u64])
-        out_f32[fo + 10u64] = r.size_milli.to_f32() / 16.0
+        out_f32[fo + 10u64] = r.size_pt()
         let uo = i * RUN_STRIDE_U32
         out_u32[uo + 0u64] = r.byte_off
         out_u32[uo + 1u64] = r.byte_len

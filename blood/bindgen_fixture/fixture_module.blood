@@ -100,9 +100,11 @@ priv fn on_fixture(
 priv fn create_fixture(width: f32, height: f32, scale: f32, init_payload: [u8]) -> FixtureSession needs { std.sys.Clock } {
     let r = blood_bridge.BinReader.new()
     let dark = r.read_bool(init_payload) ?? false
-    let host = blood_bridge.BridgeHost.open<FixtureMsg>(width, height, scale, true)
+    let seed = r.read_u32(init_payload) ?? 0u32
+    let full_motion = r.read_bool(init_payload) ?? false
+    let host = blood_bridge.BridgeHost.open<FixtureMsg>(width, height, scale, !full_motion)
     host.configure(dark, scale, blood_bridge.TIER_VECTOR_POD)
-    let model = FixtureModel { seed: r.read_u32(init_payload) ?? 0u32 }
+    let model = FixtureModel { seed }
     model.used_clock(2)
     FixtureSession { host: move host, model: move model }
 }

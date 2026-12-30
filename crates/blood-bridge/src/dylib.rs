@@ -343,6 +343,27 @@ fn library_cache() -> &'static Mutex<HashMap<PathBuf, Arc<DynamicBridgeLibrary>>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Serialize Windows `WindowHost` / D3D12 lifecycle calls and `LoadLibraryW` across threads
+/// and loaded module copies. Direct3D 12 shares one process-wide singleton `ID3D12Device` per
+/// adapter whose final `Release()` is not thread-safe against concurrent `D3D12CreateDevice`
+/// calls in another loaded module copy (or another thread after `g_dev_lock` releases).
+/// Background worker RPCs (`run_background`) never touch `WindowHost` and stay lock-free.
+#[cfg(windows)]
+fn lock_win_host() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(not(windows))]
+struct WinHostGuard;
+
+#[cfg(not(windows))]
+const fn lock_win_host() -> WinHostGuard {
+    WinHostGuard
+}
+
 /// Loaded Blood cdylib exporting the `blood_bridge_*` C-ABI.
 pub struct DynamicBridgeLibrary {
     lib_id: u64,
@@ -416,6 +437,7 @@ impl DynamicBridgeLibrary {
             return Ok(existing);
         }
 
+        let _win_host = lock_win_host();
         #[cfg(target_os = "macos")]
         let apart = os::open_apart(&key);
         #[cfg(not(target_os = "macos"))]
@@ -611,6 +633,7 @@ impl BridgeTransport for DynamicTransport {
         flags: u32,
         init_payload: &[u8],
     ) -> Result<u64, BridgeError> {
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let (ptr, len) = slice_ptr(init_payload);
         let h = unsafe { (self.lib.create)(width, height, scale, flags, ptr, len) };
@@ -623,6 +646,7 @@ impl BridgeTransport for DynamicTransport {
     }
 
     fn destroy(&self, handle: u64) -> bool {
+        let _win_host = lock_win_host();
         if !self.lib.enter_thread() {
             return false;
         }
@@ -639,6 +663,7 @@ impl BridgeTransport for DynamicTransport {
         tier: u32,
         cfg_payload: &[u8],
     ) -> Result<(), BridgeError> {
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let (ptr, len) = slice_ptr(cfg_payload);
         let ok = unsafe { (self.lib.configure)(handle, u32::from(dark), scale, tier, ptr, len) };
@@ -651,6 +676,7 @@ impl BridgeTransport for DynamicTransport {
     }
 
     fn resize(&self, handle: u64, width: f32, height: f32) -> Result<(), BridgeError> {
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let ok = unsafe { (self.lib.resize)(handle, width, height) };
         self.lib.check_trap()?;
@@ -671,6 +697,7 @@ impl BridgeTransport for DynamicTransport {
         b: i32,
         header_out: &mut [u32; HEADER_WORDS],
     ) -> Result<(), BridgeError> {
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let ok = unsafe {
             (self.lib.step)(
@@ -707,6 +734,7 @@ impl BridgeTransport for DynamicTransport {
         let Some(edit_fn) = self.lib.edit else {
             return Ok(false);
         };
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let (ptr, len) = slice_ptr(data);
         let ok = unsafe {
@@ -791,6 +819,7 @@ impl BridgeTransport for DynamicTransport {
                 symbol: "blood_bridge_dispatch_rpc",
             });
         };
+        let _win_host = lock_win_host();
         self.lib.ensure_thread_entered();
         let (req_ptr, req_len) = slice_ptr(req);
         let (rep_ptr, rep_len) = mut_slice_ptr(reply_out);

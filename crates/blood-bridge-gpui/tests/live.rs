@@ -25,14 +25,20 @@ const NAME: &str = "Привіт 🌸 all";
 
 type View = Entity<BloodBridgeView>;
 
-/// The module showing one of its pages, or nothing without a library.
-fn session(page: u32) -> Option<BridgeSession> {
+/// The module showing one of its pages with custom init payload, or nothing without a library.
+fn session_with_init(page: u32, init: &[u8]) -> Option<BridgeSession> {
     let path = std::env::var_os("BLOOD_BRIDGE_FIXTURE_LIB")?;
     let transport = Arc::new(DynamicTransport::load(path).expect("load the fixture"));
-    let mut session = BridgeSession::open(transport, 300.0, 200.0, 1.0, RenderTier::VectorPod, &[])
-        .expect("open a session");
+    let mut session =
+        BridgeSession::open(transport, 300.0, 200.0, 1.0, RenderTier::VectorPod, init)
+            .expect("open a session");
     session.rpc(OP_FORM, &page.to_le_bytes()).expect("page");
     Some(session)
+}
+
+/// The module showing one of its pages, or nothing without a library.
+fn session(page: u32) -> Option<BridgeSession> {
+    session_with_init(page, &[])
 }
 
 fn open(cx: &mut TestAppContext) -> Option<(View, &mut VisualTestContext)> {
@@ -388,6 +394,37 @@ fn the_host_scrolls_what_blood_does_not(cx: &mut TestAppContext) {
     assert_eq!(wheel(-20.0), 0, "Blood's list moves");
     assert_eq!(wheel(-900.0), 0, "to its end");
     assert_eq!(wheel(-20.0), 1, "then the page");
+}
+
+#[gpui::test]
+fn discrete_line_wheel_eases_and_hands_off_at_end(cx: &mut TestAppContext) {
+    let Some(session) = session_with_init(2, &[0, 0, 0, 0, 0, 1]) else {
+        return;
+    };
+    let row = session.frame().slots[0].rect;
+    let (page, cx) = cx.add_window_view(|_, cx| Page {
+        view: cx.new(|cx| BloodBridgeView::new(session, cx)),
+        wheels: 0,
+    });
+    let position = point(px(row[0] + 5.0), px(row[1] + 5.0));
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    let mut wheel = |lines: f32| {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0.0, lines)),
+            ..ScrollEvent::default()
+        });
+        page.read_with(cx, |page, app| {
+            (page.wheels, page.view.read(app).session().wakeup())
+        })
+    };
+    let (wheels, wake) = wheel(-1.0);
+    assert_eq!(wheels, 0, "Blood eases the discrete notch");
+    assert_eq!(wake, blood_bridge_gpui::Wakeup::Now);
+    let (wheels, _) = wheel(-30.0);
+    assert_eq!(wheels, 0, "Blood eases to its end");
+    let (wheels, _) = wheel(-1.0);
+    assert_eq!(wheels, 1, "then hands off to the page immediately");
 }
 
 gpui::actions!(live, [Next, Previous, Chord]);

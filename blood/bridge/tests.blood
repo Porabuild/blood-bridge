@@ -133,6 +133,16 @@ test "BridgeHost steps generic Blood app, exports POD planes, NativeSlots, curso
     // Verify clipboard bidirectional sync.
     host.set_clipboard("copied-from-host")
     assert host.surface.win.clipboard == "copied-from-host"
+
+    // Verify TextRun.size_pt() exports realistic point sizes (not 4x-inflated 1/64 pt units).
+    let rf = [0.0f32; 88]
+    let ru = [0u32; 32]
+    let n_runs = host.read_runs(mut rf, mut ru)
+    assert n_runs >= 1u32
+    for i in 0u64..n_runs.to_u64() {
+        let sz = rf[i * RUN_STRIDE_F32 + 10u64]
+        assert sz >= 8.0 && sz <= 24.0
+    }
     host.surface.win.clipboard = "copied-from-blood"
     host.surface.win.clipboard_dirty = true
     let hdr_clip = host.step_pod(mut app, 5000000u64, 0u32, 0u32, 0, 0, draw_demo, on_demo)
@@ -422,4 +432,51 @@ test "a last control that sees keys lets Tab leave, or keeps it" {
             if !takes { break }
         }
     }
+}
+
+priv fn draw_pointer_only_last(_app: TapApp, mut v: ui.View<PageMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button("first", "First", PageMsg.Tap)
+        v.button("last", "Last", PageMsg.Tap)
+        v.on_input_masked(ui.InputMask.pointer(), |move _e| .Take)
+    }
+}
+
+test "a last control with a pointer-only input handler lets Tab leave" {
+    let app = TapApp {}
+    let host = open_tap(mut app, draw_pointer_only_last)
+    let _ = host.step_pod(mut app, 0, ui.engine.EV_FOCUS, 0, FOCUS_LAST, 0, draw_pointer_only_last, on_tap)
+    let hdr = host.step_pod(mut app, 0, ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0, draw_pointer_only_last, on_tap)
+    assert hdr.focus_id == 0u64
+    assert (hdr.flags & FLAG_TAB_OUT) != 0u32
+}
+
+test "notched wheel scroll in full motion sets FLAG_SCROLLED, animates, settles, and clears at end" {
+    let host = BridgeHost.open<PageMsg>(320.0, 200.0, 1.0, false)
+    let app = TapApp {}
+    for _ in 0u32..3 {
+        host.invalidate()
+        let _ = host.step_pod(mut app, 0u64, 0u32, 0u32, 0, 0, draw_long_list, on_tap)
+    }
+    let _ = host.step_pod(mut app, 1_000_000u64, ui.engine.EV_MOVE, 0u32, 320, 320, draw_long_list, on_tap)
+    let first = host.step_pod(mut app, 2_000_000u64, ui.engine.EV_SCROLL, ui.engine.WHEEL_NOTCH, 0, -640, draw_long_list, on_tap)
+    assert (first.flags & FLAG_SCROLLED) != 0u32
+    assert (first.flags & FLAG_ANIMATING) != 0u32
+
+    let now = 2_000_000u64
+    let settled = false
+    for _ in 0u32..60 {
+        now += 16_000_000u64
+        let tick = host.step_pod(mut app, now, ui.engine.EV_TICK, 0u32, 0, 0, draw_long_list, on_tap)
+        if (tick.flags & FLAG_ANIMATING) == 0u32 {
+            settled = true
+            break
+        }
+    }
+    assert settled
+
+    let to_end = host.step_pod(mut app, now + 1_000_000u64, ui.engine.EV_SCROLL, ui.engine.WHEEL_NOTCH, 0, -16000, draw_long_list, on_tap)
+    assert (to_end.flags & FLAG_SCROLLED) != 0u32
+    let past_end = host.step_pod(mut app, now + 2_000_000u64, ui.engine.EV_SCROLL, ui.engine.WHEEL_NOTCH, 0, -640, draw_long_list, on_tap)
+    assert (past_end.flags & FLAG_SCROLLED) == 0u32
 }

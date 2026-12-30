@@ -11,7 +11,7 @@
   <a href="https://github.com/Porabuild/blood-bridge/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Porabuild/blood-bridge/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/Porabuild/blood-bridge/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Porabuild/blood-bridge?color=be1835"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-18181b"></a>
-  <img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-be1835">
+  <img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-be1835">
   <img alt="Rust 1.101" src="https://img.shields.io/badge/Rust-1.101-18181b">
   <img alt="Zero runtime deps" src="https://img.shields.io/badge/runtime%20deps-0-16a34a">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-52525b">
@@ -23,7 +23,7 @@
 
 Building the same UI component library, interactive canvas, or high-speed engine separately in Blood, Rune, and GPUI multiplies bugs and maintenance. **`blood-bridge`** keeps **one canonical Blood `ui.App<Msg>` implementation** and embeds it natively inside any host framework over a flat, versioned C-ABI:
 
-- **Single Source of Truth:** Author layout, motion, keyboard/pointer interaction, focus rings, overlays, and accessibility once in Blood `0.0.25`.
+- **Single Source of Truth:** Author layout, motion, keyboard/pointer interaction, focus rings, overlays, and accessibility once in Blood `0.0.28`.
 - **Two First-Class Modes:**
   - **Mode A (Whole-Module Embed):** Load a compiled Blood `cdylib` directly as a fast backend + UI driver over typed binary RPCs, semantic events, and named `NativeSlot` portals.
   - **Mode B (Binary Widget Tree `BWT1`):** Compose individual typed widgets from Rust via `blood-bindgen`-generated builders committed into Blood over one length-prefixed little-endian arena.
@@ -57,19 +57,19 @@ flowchart LR
 
 | Path | Artifact | Runtime / External Deps | Role |
 | --- | --- | --- | --- |
-| [`blood/bridge/`](blood/bridge) | `blood_bridge` | Blood `0.0.25` (`ui`, `ui.web`) | Generic C-ABI host, `BridgeHost`, `BinReader`/`BinWriter`, `BWT1` decoder |
+| [`blood/bridge/`](blood/bridge) | `blood_bridge` | Blood `0.0.28` (`ui`, `ui.authority`, `ui.tokens`, `ui.web`) | Generic C-ABI host, `BridgeHost`, `BinReader`/`BinWriter`, `BWT1` decoder |
 | [`crates/blood-bridge/`](crates/blood-bridge) | `blood-bridge` | Rust 2024 (`1.101`), **0 deps** | Dynamic loader (`LoadLibraryW` / `dlopen`), `BridgeSession`, `WidgetTree`, `HostVTable` |
 | [`crates/blood-bridge-rune/`](crates/blood-bridge-rune) | `blood-bridge-rune` | Rust 2024 (`1.101`), `blood-bridge`, `rune` | Rune Tier 1/2 adapter with anchored `El::portal` & `WakeKey` |
 | [`crates/blood-bridge-gpui/`](crates/blood-bridge-gpui) | `blood-bridge-gpui` | Rust 2024 (`1.101`), `blood-bridge`, `gpui = "=0.3.0"` | GPUI Tier 1/2 adapter with `gpui::deferred`, UTF-16 IME, Windows Medium font parity |
 | [`crates/blood-bridge-build/`](crates/blood-bridge-build) | `blood-bridge-build` | Rust 2024 (`1.101`), **0 deps** | `build.rs` helper: regenerates bindings and builds the Blood module |
-| [`blood/bindgen/`](blood/bindgen) | `blood-bindgen` | Blood `0.0.25`, **0 deps** | Schema-to-Blood + Rust binary codec, builder & C-ABI export generator (`--check` CI drift gate) |
+| [`blood/bindgen/`](blood/bindgen) | `blood-bindgen` | Blood `0.0.28`, **0 deps** | Schema-to-Blood + Rust binary codec, builder & C-ABI export generator (`--check` CI drift gate) |
 | [`examples/counter/`](examples/counter) | `counter_demo` | Blood + Rust | End-to-end runnable Mode A cdylib + Rust FFI host showcase |
 
 ---
 
 ## Quick Start
 
-With Blood `0.0.25`, Rust `1.101`, and `blood-bindgen` from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest):
+With Blood `0.0.28`, Rust `1.101`, and `blood-bindgen` from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest):
 
 ```sh
 blood-bindgen init my_app
