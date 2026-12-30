@@ -1,0 +1,9 @@
+/// The `blood-bindgen` program. It is a package of its own because Blood lets only a
+/// project's own packages provide host access; `blood_bindgen` stays a plain library that
+/// other projects can fetch.
+namespace bindgen_cli
+
+/// Run `blood-bindgen` with the process arguments.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { blood_bindgen.run(std.os.args()) }
+}

@@ -1,5 +1,5 @@
 /// Generic binary widget-tree arena wire envelope (`BWT1`) shared byte-for-byte
-/// with `crates/blood-bridge/src/tree.rs` and `tools/blood-bindgen`.
+/// with `crates/blood-bridge/src/tree.rs` and `blood/bindgen`.
 ///
 /// Layout (little-endian):
 ///   - `magic: u32 = 0x4257_5431` (`"BWT1"`)

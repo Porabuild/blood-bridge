@@ -15,4 +15,4 @@ Instead, report privately via [GitHub Security Advisories](https://github.com/Po
 
 ## Supported Versions
 
-Only the latest `0.1.x` release receives security fixes while the project is pre-`1.0`.
+Only the latest `0.2.x` release receives security fixes while the project is pre-`1.0`.

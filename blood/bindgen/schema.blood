@@ -1,0 +1,890 @@
+/// Schema model, validation, and `blood --json map` enrichment.
+namespace blood_bindgen
+
+/// A schema, map, or command-line problem, worded for the person who wrote the input.
+@derive(Show)
+pub struct BindgenError {
+    pub message: str
+}
+
+/// Wire scalar supported by both `BinReader`/`BinWriter` implementations.
+@derive(Copy, Eq)
+pub enum Scalar {
+    Bool
+    U8
+    U16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+    Str
+    Bytes
+}
+
+/// Resolved field type.
+pub enum Type {
+    Scalar { scalar: Scalar }
+    Enum { name: str }
+    Record { name: str }
+    Option { inner: Box<Type> }
+    List { inner: Box<Type> }
+}
+
+/// Validated field default. `Absent` means "use the type's own default".
+pub enum Default {
+    Absent
+    Bool { value: bool }
+    Int { digits: str }
+    Float { value: f64 }
+    Str { value: str }
+    Variant { name: str }
+}
+
+pub struct EnumVariant {
+    pub name: str
+    pub tag: u64
+    pub doc: str
+}
+
+pub struct EnumDef {
+    pub name: str
+    pub variants: Vec<EnumVariant>
+    pub doc: str
+}
+
+pub struct FieldDef {
+    pub name: str
+    pub ty: Type
+    pub default: Default
+    pub required: bool
+    pub doc: str
+}
+
+pub struct RecordDef {
+    pub name: str
+    pub fields: Vec<FieldDef>
+    pub doc: str
+}
+
+pub struct RpcDef {
+    pub name: str
+    pub op: u64
+    pub request: Vec<FieldDef>
+    pub reply: Vec<FieldDef>
+    /// The handler only reads the model, so nothing is redrawn.
+    pub read_only: bool
+    pub doc: str
+}
+
+pub struct EventDef {
+    pub name: str
+    pub tag: u64
+    pub fields: Vec<FieldDef>
+    pub doc: str
+}
+
+pub struct WidgetDef {
+    pub name: str
+    pub tag: u64
+    pub family: str
+    pub fields: Vec<FieldDef>
+    pub blood_fn: str
+    pub interactive: bool
+    pub container: bool
+    pub overlay: bool
+    pub doc: str
+    pub blood_file: str
+    pub blood_sig: str
+}
+
+/// The author's side of a generated `blood_bridge_*` export module. Paths are Blood names as
+/// seen from `blood_namespace`.
+pub struct ModuleDef {
+    pub model: str
+    pub msg: str
+    pub draw: str
+    pub update: str
+    /// Separate view for GPU pixels; `draw` is used for both tiers without it.
+    pub draw_gpu: Option<str>
+    /// Name of the generated session struct.
+    pub session: str
+    pub create: Option<str>
+    pub configure: Option<str>
+    pub step: Option<str>
+    pub edit: Option<str>
+    pub rpc: Option<str>
+}
+
+/// Fully validated bridge schema. Emitters rely on every type name resolving and on records
+/// being acyclic.
+pub struct BridgeSchema {
+    pub package: str
+    pub blood_namespace: str
+    pub rust_module_doc: str
+    pub enums: Vec<EnumDef>
+    pub records: Vec<RecordDef>
+    pub rpcs: Vec<RpcDef>
+    pub events: Vec<EventDef>
+    pub widgets: Vec<WidgetDef>
+    pub module: Option<ModuleDef>
+}
+
+// ---------------------------------------------------------------------------
+// JSON input shapes
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct RawVariant {
+    name: str
+    tag: Option<i64> = .None
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawEnum {
+    name: str
+    variants: Vec<RawVariant> = []
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawField {
+    name: str
+    r#type: str
+    default: Option<std.json.Value> = .None
+    required: bool = false
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawRecord {
+    name: str
+    fields: Vec<RawField> = []
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawRpc {
+    name: str
+    op: i64
+    request: Vec<RawField> = []
+    reply: Vec<RawField> = []
+    read_only: bool = false
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawEvent {
+    name: str
+    tag: i64
+    fields: Vec<RawField> = []
+    doc: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawWidget {
+    name: str
+    tag: i64
+    family: str = "core"
+    fields: Vec<RawField> = []
+    blood_fn: str = ""
+    interactive: bool = false
+    container: bool = false
+    overlay: bool = false
+    doc: Option<str> = .None
+    blood_file: str = ""
+    blood_sig: Option<str> = .None
+}
+
+// Unknown keys are refused below: a misspelled hook would otherwise just never run.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawHooks {
+    create: Option<str> = .None
+    configure: Option<str> = .None
+    step: Option<str> = .None
+    edit: Option<str> = .None
+    rpc: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawModule {
+    model: str
+    msg: str
+    draw: str
+    update: str
+    draw_gpu: Option<str> = .None
+    session: str = "BridgeSession"
+    hooks: RawHooks = RawHooks {}
+}
+
+@derive(std.Json)
+priv struct RawSchema {
+    schema_version: i64 = 1
+    package: str
+    blood_namespace: str
+    rust_module_doc: Option<str> = .Some("Generated typed binary bridge protocol.")
+    enums: Vec<RawEnum> = []
+    records: Vec<RawRecord> = []
+    rpcs: Vec<RawRpc> = []
+    events: Vec<RawEvent> = []
+    widgets: Vec<RawWidget> = []
+    module: Option<RawModule> = .None
+}
+
+/// One symbol from `blood --json map --sig --docs`.
+@derive(std.Json)
+pub struct MapEntry {
+    pub name: str = ""
+    pub kind: str = ""
+    pub visibility: Option<str> = .None
+    pub file: Option<str> = .None
+    pub doc: Option<str> = .None
+    pub sig: Option<str> = .None
+}
+
+/// The part of `blood --json map --sig --docs` output that bindgen reads.
+@derive(std.Json)
+pub struct BloodMap {
+    pub sigs: Vec<MapEntry> = []
+}
+
+priv fn bad_json(what: str, text: str, e: std.json.Bad) -> BindgenError {
+    BindgenError { message: "$what is not valid: ${e.format_in(std.bytes.of_str(text))}" }
+}
+
+/// Parse `blood --json map --sig --docs` output (or a filtered snapshot of it).
+pub fn parse_map(text: str) -> BloodMap fails { BindgenError } {
+    try { std.json.decode<BloodMap>(text)? } catch { e => fail bad_json("Blood map JSON", text, e) }
+}
+
+// ---------------------------------------------------------------------------
+// Lookups and Copy layout
+// ---------------------------------------------------------------------------
+
+/// The enum called `name`; validated schemas always have it.
+pub fn BridgeSchema.enum_named(s: BridgeSchema, name: str) -> Option<view EnumDef> {
+    for i in 0..s.enums.len() {
+        if s.enums[i].name == name { return s.enums.get_view(i) }
+    }
+    .None
+}
+
+/// The record called `name`; validated schemas always have it.
+pub fn BridgeSchema.record_named(s: BridgeSchema, name: str) -> Option<view RecordDef> {
+    for i in 0..s.records.len() {
+        if s.records[i].name == name { return s.records.get_view(i) }
+    }
+    .None
+}
+
+/// Largest struct bindgen marks `@derive(Copy)` in Blood.
+pub const BLOOD_COPY_MAX_BYTES: u64 = 128
+
+@derive(Copy)
+priv struct Layout {
+    size: u64
+    align: u64
+}
+
+priv fn align_up(offset: u64, align: u64) -> u64 {
+    (offset + align - 1) / align * align
+}
+
+priv fn scalar_layout(s: Scalar) -> Option<Layout> {
+    match s {
+        .Bool | .U8 => .Some(Layout { size: 1, align: 1 })
+        .U16 => .Some(Layout { size: 2, align: 2 })
+        .U32 | .I32 | .F32 => .Some(Layout { size: 4, align: 4 })
+        .U64 | .I64 | .F64 => .Some(Layout { size: 8, align: 8 })
+        .Str | .Bytes => .None
+    }
+}
+
+/// Size and alignment when `ty` is `Copy` in Blood, else `.None`.
+priv fn copy_layout(s: BridgeSchema, ty: Type) -> Option<Layout> {
+    match ty {
+        .Scalar { scalar } => scalar_layout(scalar)
+        .Enum { .. } => .Some(Layout { size: 1, align: 1 })
+        .List { .. } => .None
+        .Option { inner } => {
+            let .Some(lay) = copy_layout(s, inner.view()) else { return .None }
+            .Some(Layout { size: align_up(align_up(1, lay.align) + lay.size, lay.align), align: lay.align })
+        }
+        .Record { name } => {
+            let .Some(rec) = s.record_named(name) else { return .None }
+            let .Some(lay) = fields_copy_layout(s, rec.fields) else { return .None }
+            if lay.size > BLOOD_COPY_MAX_BYTES { .None } else { .Some(lay) }
+        }
+    }
+}
+
+priv fn fields_copy_layout(s: BridgeSchema, fields: Vec<FieldDef>) -> Option<Layout> {
+    let offset = 0u64
+    let max_align = 1u64
+    for f in fields {
+        let .Some(lay) = copy_layout(s, f.ty) else { return .None }
+        offset = align_up(offset, lay.align) + lay.size
+        max_align = std.num.max(max_align, lay.align)
+    }
+    .Some(Layout { size: align_up(offset, max_align), align: max_align })
+}
+
+/// Whether a Blood value of `ty` is `Copy`.
+pub fn is_copy_type(s: BridgeSchema, ty: Type) -> bool {
+    copy_layout(s, ty).is_some()
+}
+
+/// Whether a generated Blood struct with `fields` gets `@derive(Copy)`.
+pub fn is_copy_struct(s: BridgeSchema, fields: Vec<FieldDef>) -> bool {
+    if fields_copy_layout(s, fields) is .Some(lay) { lay.size <= BLOOD_COPY_MAX_BYTES } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+/// Keywords reserved by Blood 0.0.25 or Rust 2024.
+priv fn is_reserved_word(name: str) -> bool {
+    match name {
+        "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "catch" => true
+        "const" | "continue" | "crate" | "defer" | "do" | "dyn" | "else" | "enum" => true
+        "extern" | "false" | "final" | "fn" | "for" | "gen" | "if" | "impl" | "in" => true
+        "is" | "let" | "loop" | "macro" | "match" | "mod" | "move" | "mut" => true
+        "namespace" | "needs" | "override" | "priv" | "provide" | "pub" | "ref" => true
+        "region" | "requires" | "return" | "self" | "Self" | "static" | "struct" => true
+        "super" | "test" | "trait" | "true" | "try" | "type" | "typeof" | "unsafe" => true
+        "unsized" | "use" | "virtual" | "where" | "while" | "with" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn is_ident(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alpha = std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) || b == 95u8
+        let digit = b >= 48u8 && b <= 57u8
+        if !(alpha || (digit && i > 0)) { return false }
+    }
+    true
+}
+
+priv fn check_ident(label: str, name: str) fails { BindgenError } {
+    if !is_ident(name) {
+        fail BindgenError { message: "Invalid identifier for $label: '$name'" }
+    }
+    if name.starts_with("__bg_") {
+        fail BindgenError { message: "Identifier prefix '__bg_' is reserved for codegen in $label: '$name'" }
+    }
+    if is_reserved_word(name) {
+        fail BindgenError { message: "Reserved Blood/Rust keyword cannot be used for $label: '$name'" }
+    }
+}
+
+priv fn scalar_named(name: str) -> Option<Scalar> {
+    match name {
+        "bool" => .Some(.Bool)
+        "u8" => .Some(.U8)
+        "u16" => .Some(.U16)
+        "u32" => .Some(.U32)
+        "i32" => .Some(.I32)
+        "u64" => .Some(.U64)
+        "i64" => .Some(.I64)
+        "f32" => .Some(.F32)
+        "f64" => .Some(.F64)
+        "str" => .Some(.Str)
+        "bytes" => .Some(.Bytes)
+        _ => .None
+    }
+}
+
+/// Schema (and codec method) spelling of `s`.
+pub fn scalar_name(s: Scalar) -> str {
+    match s {
+        .Bool => "bool"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .I32 => "i32"
+        .U64 => "u64"
+        .I64 => "i64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Str => "str"
+        .Bytes => "bytes"
+    }
+}
+
+/// Names already taken in the generated modules, so collisions fail here and not in a compiler.
+priv struct Names {
+    types: Set<str>
+    consts: Set<str>
+    rpc_fns: Set<str>
+    enums: Set<str>
+    records: Set<str>
+}
+
+priv fn Names.new() -> Names {
+    let types: Set<str> = Set.new<str>()
+    for t in ["bool", "u8", "u16", "u32", "i32", "u64", "i64", "f32", "f64", "str", "bytes",
+        "RpcClient", "ModuleEvent", "WidgetMeta", "WIDGET_CATALOG", "facade"] {
+        let _ = types.insert(t.clone())
+    }
+    Names {
+        types: move types
+        consts: Set.new<str>()
+        rpc_fns: Set.new<str>()
+        enums: Set.new<str>()
+        records: Set.new<str>()
+    }
+}
+
+priv fn Names.claim_type(mut n: Names, name: str, label: str) fails { BindgenError } {
+    if !n.types.insert(name.clone()) {
+        fail BindgenError { message: "Generated symbol collision for $label: '$name'" }
+    }
+}
+
+priv fn Names.claim_const(mut n: Names, name: str, label: str) fails { BindgenError } {
+    if !n.consts.insert(name.clone()) {
+        fail BindgenError { message: "Generated constant collision for $label: '$name'" }
+    }
+}
+
+priv fn parse_type(n: Names, text: str) -> Type fails { BindgenError } {
+    let t = text.trim()
+    if t.ends_with(">") {
+        if t.starts_with("vec<") {
+            return Type.List { inner: Box.new(parse_type(n, t[4..t.len() - 1])?) }
+        }
+        if t.starts_with("option<") {
+            return Type.Option { inner: Box.new(parse_type(n, t[7..t.len() - 1])?) }
+        }
+    }
+    if scalar_named(t) is .Some(s) { return Type.Scalar { scalar: s } }
+    if n.enums.contains(t) { return Type.Enum { name: move t } }
+    if n.records.contains(t) { return Type.Record { name: move t } }
+    fail BindgenError { message: "Unknown schema type: '$text'" }
+}
+
+/// Canonical decimal digits when `v` is an integer literal in `lo..=hi`.
+priv fn int_in_range(v: std.json.Value, lo: i64, hi: u64) -> Option<str> {
+    if v.as_u64() is .Some(u) { return if u <= hi { .Some("$u") } else { .None } }
+    if v.as_i64() is .Some(i) { return if i >= lo { .Some("$i") } else { .None } }
+    .None
+}
+
+priv fn check_default(
+    enums: Vec<EnumDef>,
+    at: str,
+    ty: Type,
+    raw: Option<std.json.Value>,
+) -> Default fails { BindgenError } {
+    let .Some(v) = raw else { return .Absent }
+    if v.is_null() { return .Absent }
+    match ty {
+        .Scalar { scalar } => {
+            let name = scalar_name(scalar)
+            let int: Option<str> = .None
+            match scalar {
+                .Bool => {
+                    if v.as_bool() is .Some(b) { return Default.Bool { value: b } }
+                    fail BindgenError { message: "$at: bool default must be boolean, got $v" }
+                }
+                .Str => {
+                    if v.as_str() is .Some(s) { return Default.Str { value: s } }
+                    fail BindgenError { message: "$at: str default must be string, got $v" }
+                }
+                .F32 | .F64 => {
+                    if v.as_f64() is .Some(x) {
+                        if std.f64.is_finite(x) { return Default.Float { value: x } }
+                    }
+                    fail BindgenError { message: "$at: $name default must be a finite number, got $v" }
+                }
+                .Bytes => {
+                    fail BindgenError { message: "$at: non-null default is not supported for `bytes`" }
+                }
+                .U8 => { int = int_in_range(v, 0, 0xFF) }
+                .U16 => { int = int_in_range(v, 0, 0xFFFF) }
+                .U32 => { int = int_in_range(v, 0, 0xFFFFFFFF) }
+                .I32 => { int = int_in_range(v, -0x80000000, 0x7FFFFFFF) }
+                .U64 => { int = int_in_range(v, 0, std.u64.MAX) }
+                .I64 => { int = int_in_range(v, std.i64.MIN, 0x7FFFFFFFFFFFFFFF) }
+            }
+            let .Some(digits) = int else {
+                fail BindgenError { message: "$at: $name default must be an integer in range, got $v" }
+            }
+            Default.Int { digits: move digits }
+        }
+        .Enum { name } => {
+            if v.as_str() is .Some(want) {
+                for e in enums {
+                    if e.name == name {
+                        for variant in e.variants {
+                            if variant.name == want { return Default.Variant { name: want.clone() } }
+                        }
+                    }
+                }
+            }
+            fail BindgenError { message: "$at: invalid default $v for enum $name" }
+        }
+        _ => fail BindgenError { message: "$at: non-null default is not supported for composite types" }
+    }
+}
+
+priv fn parse_fields(
+    n: Names,
+    enums: Vec<EnumDef>,
+    raw: Vec<RawField>,
+    owner: str,
+) -> Vec<FieldDef> fails { BindgenError } {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<FieldDef> = []
+    for f in raw {
+        check_ident("$owner.field", f.name)?
+        if !seen.insert(f.name.clone()) {
+            fail BindgenError { message: "Duplicate field '${f.name}' in $owner" }
+        }
+        let ty = try { parse_type(n, f.r#type)? } catch {
+            BindgenError { message } => fail BindgenError { message: "$owner.${f.name}: $message" }
+        }
+        let default = check_default(enums, "$owner.${f.name}", ty, f.default)?
+        out.push(FieldDef {
+            name: f.name.clone()
+            ty: move ty
+            default: move default
+            required: f.required
+            doc: normalize_doc(f.doc ?? "")
+        })
+    }
+    out
+}
+
+priv fn parse_enum(mut n: Names, raw: RawEnum) -> EnumDef fails { BindgenError } {
+    check_ident("enum", raw.name)?
+    n.claim_type(raw.name, "enum")?
+    let _ = n.enums.insert(raw.name.clone())
+    let names: Set<str> = Set.new<str>()
+    let tags: Set<u64> = Set.new<u64>()
+    let variants: Vec<EnumVariant> = []
+    for i in 0..raw.variants.len() {
+        let v = raw.variants[i]
+        check_ident("enum ${raw.name} variant", v.name)?
+        let tag = v.tag ?? i.to_i64()
+        if tag < 0 || tag > 255 {
+            fail BindgenError { message: "Enum ${raw.name}.${v.name} tag out of u8 range: $tag" }
+        }
+        if !names.insert(v.name.clone()) || !tags.insert(tag.to_u64()) {
+            fail BindgenError { message: "Duplicate variant name or tag in enum ${raw.name}: ${v.name}=$tag" }
+        }
+        variants.push(EnumVariant { name: v.name.clone(), tag: tag.to_u64(), doc: normalize_doc(v.doc ?? "") })
+    }
+    if variants.is_empty() {
+        fail BindgenError { message: "Enum ${raw.name} must declare at least one variant" }
+    }
+    EnumDef { name: raw.name.clone(), variants: move variants, doc: normalize_doc(raw.doc ?? "") }
+}
+
+/// A positive tag no larger than `max`, unique within `seen`.
+priv fn claim_tag(mut seen: Set<u64>, what: str, tag: i64, max: i64) -> u64 fails { BindgenError } {
+    if tag <= 0 || tag > max {
+        fail BindgenError { message: "$what must be in 1..=$max, got $tag" }
+    }
+    if !seen.insert(tag.to_u64()) {
+        fail BindgenError { message: "$what $tag collides with a reserved or earlier value" }
+    }
+    tag.to_u64()
+}
+
+priv fn names_record(ty: Type) -> Option<str> {
+    match ty {
+        .Record { name } => .Some(name.clone())
+        .Option { inner } => names_record(inner.view())
+        .List { inner } => names_record(inner.view())
+        _ => .None
+    }
+}
+
+/// Refuse records that contain themselves, directly or through other records.
+priv fn check_acyclic(
+    records: Vec<RecordDef>,
+    name: str,
+    mut visiting: Vec<str>,
+    mut done: Set<str>,
+) fails { BindgenError } {
+    if done.contains(name) { return }
+    if visiting.contains(name) {
+        fail BindgenError { message: "Recursive record cycle involving '$name'" }
+    }
+    visiting.push(name.clone())
+    for r in records {
+        if r.name == name {
+            for f in r.fields {
+                if names_record(f.ty) is .Some(next) {
+                    check_acyclic(records, next, mut visiting, mut done)?
+                }
+            }
+        }
+    }
+    visiting.truncate(visiting.len() - 1)
+    let _ = done.insert(name.clone())
+}
+
+priv fn is_pub_fn(e: MapEntry) -> bool {
+    e.kind == "fn" && (e.visibility ?? "") == "pub"
+}
+
+/// `pub fn` entries of `map` by name, refusing duplicates.
+priv fn index_map(map: BloodMap) -> Map<str, u64> fails { BindgenError } {
+    let out = Map.new<str, u64>()
+    for i in 0..map.sigs.len() {
+        let e = map.sigs[i]
+        if is_pub_fn(e) {
+            if out.contains(e.name) {
+                fail BindgenError { message: "Duplicate pub fn entry in blood --json map: '${e.name}'" }
+            }
+            out.insert(e.name.clone(), i)
+        }
+    }
+    out
+}
+
+priv fn slashes(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn parse_widget(
+    mut n: Names,
+    mut tags: Set<u64>,
+    enums: Vec<EnumDef>,
+    raw: RawWidget,
+    map: Option<BloodMap>,
+    by_name: Map<str, u64>,
+) -> WidgetDef fails { BindgenError } {
+    let name = raw.name.clone()
+    check_ident("widget", name)?
+    let tag = claim_tag(mut tags, "Widget $name tag", raw.tag, 0xFFFF)?
+    n.claim_type(name, "widget $name facade alias")?
+    n.claim_type("${name}Props", "widget $name props")?
+    n.claim_type("${name}Builder", "widget $name builder")?
+    n.claim_const("KIND_${to_screaming_snake(name)}", "widget $name")?
+
+    let blood_fn = raw.blood_fn.trim()
+    let doc = normalize_doc(raw.doc ?? "")
+    let blood_file = slashes(raw.blood_file)
+    let blood_sig = normalize_doc(raw.blood_sig ?? "")
+    if map is .Some(m) && !blood_fn.is_empty() {
+        let .Some(at) = by_name.lookup(blood_fn) else {
+            fail BindgenError {
+                message: "Widget $name references blood_fn '$blood_fn' missing from blood --json map (pub fn)"
+            }
+        }
+        let entry = m.sigs[at]
+        doc = or_else(normalize_doc(entry.doc ?? ""), doc)
+        blood_file = slashes(entry.file ?? "")
+        blood_sig = normalize_doc(entry.sig ?? "")
+    }
+    let fields = parse_fields(n, enums, raw.fields, "widget $name")?
+    WidgetDef {
+        name: move name
+        tag: tag
+        family: raw.family.clone()
+        fields: move fields
+        blood_fn: move blood_fn
+        interactive: raw.interactive
+        container: raw.container
+        overlay: raw.overlay
+        doc: move doc
+        blood_file: move blood_file
+        blood_sig: move blood_sig
+    }
+}
+
+/// A Blood name of the author's, such as `draw` or `app.view.draw`, that cannot clash with
+/// what the export emitter defines itself.
+priv fn check_author_path(label: str, path: str) fails { BindgenError } {
+    for part in path.split(".") { check_ident(label, part)? }
+    if path.starts_with("blood_bridge_") || path == STEP_FN || path == EDIT_FN || path == REPAINT_FN {
+        fail BindgenError { message: "$label uses a name reserved for generated code: '$path'" }
+    }
+}
+
+priv fn check_hook(name: str, path: Option<str>) -> Option<str> fails { BindgenError } {
+    if path is .Some(p) { check_author_path("module.$name", p)? }
+    path.clone()
+}
+
+priv fn parse_module(mut n: Names, raw: RawModule) -> ModuleDef fails { BindgenError } {
+    check_author_path("module.model", raw.model)?
+    check_author_path("module.msg", raw.msg)?
+    check_author_path("module.draw", raw.draw)?
+    check_author_path("module.update", raw.update)?
+    check_ident("module.session", raw.session)?
+    n.claim_type(raw.session, "module.session")?
+    ModuleDef {
+        model: raw.model.clone()
+        msg: raw.msg.clone()
+        draw: raw.draw.clone()
+        update: raw.update.clone()
+        draw_gpu: check_hook("draw_gpu", raw.draw_gpu)?
+        session: raw.session.clone()
+        create: check_hook("hooks.create", raw.hooks.create)?
+        configure: check_hook("hooks.configure", raw.hooks.configure)?
+        step: check_hook("hooks.step", raw.hooks.step)?
+        edit: check_hook("hooks.edit", raw.hooks.edit)?
+        rpc: check_hook("hooks.rpc", raw.hooks.rpc)?
+    }
+}
+
+/// Parse and validate a JSON schema, taking widget docs, files, and signatures from `map`
+/// when it is given.
+pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { BindgenError } {
+    let raw = try { std.json.decode<RawSchema>(text)? } catch { e => fail bad_json("Schema JSON", text, e) }
+    if raw.schema_version != 1 {
+        fail BindgenError { message: "Unsupported schema_version: ${raw.schema_version}" }
+    }
+    let n = Names.new()
+
+    let enums: Vec<EnumDef> = []
+    for e in raw.enums { enums.push(parse_enum(mut n, e)?) }
+
+    // Claim every record name first: records may refer to records declared later.
+    for r in raw.records {
+        check_ident("record", r.name)?
+        n.claim_type(r.name, "record")?
+        let _ = n.records.insert(r.name.clone())
+    }
+    let records: Vec<RecordDef> = []
+    for r in raw.records {
+        let fields = parse_fields(n, enums, r.fields, "record ${r.name}")?
+        if fields.is_empty() {
+            fail BindgenError { message: "Record ${r.name} must declare at least one field" }
+        }
+        records.push(RecordDef { name: r.name.clone(), fields: move fields, doc: normalize_doc(r.doc ?? "") })
+    }
+    let done: Set<str> = Set.new<str>()
+    for r in records {
+        let visiting: Vec<str> = []
+        check_acyclic(records, r.name, mut visiting, mut done)?
+    }
+
+    let rpcs: Vec<RpcDef> = []
+    let ops: Set<u64> = Set.new<u64>()
+    for r in raw.rpcs {
+        let name = r.name.clone()
+        check_ident("rpc", name)?
+        let op = claim_tag(mut ops, "RPC $name op", r.op, 0xFFFFFFFF)?
+        n.claim_type("${name}Request", "rpc $name request")?
+        n.claim_type("${name}Reply", "rpc $name reply")?
+        n.claim_const("RPC_${to_screaming_snake(name)}", "rpc $name")?
+        let method = to_snake_case(name)
+        if method == "new" || !n.rpc_fns.insert(method.clone()) {
+            fail BindgenError { message: "Duplicate or reserved RPC snake_case method name: '$method'" }
+        }
+        let request = parse_fields(n, enums, r.request, "rpc $name.request")?
+        let reply = parse_fields(n, enums, r.reply, "rpc $name.reply")?
+        rpcs.push(RpcDef {
+            name: move name
+            op: op
+            request: move request
+            reply: move reply
+            read_only: r.read_only
+            doc: normalize_doc(r.doc ?? "")
+        })
+    }
+
+    let events: Vec<EventDef> = []
+    let event_tags: Set<u64> = Set.new<u64>()
+    for ev in raw.events {
+        let name = ev.name.clone()
+        check_ident("event", name)?
+        let tag = claim_tag(mut event_tags, "Event $name tag", ev.tag, 0xFFFFFFFF)?
+        n.claim_type("${name}Event", "event $name")?
+        n.claim_const("EV_${to_screaming_snake(name)}", "event $name")?
+        let fields = parse_fields(n, enums, ev.fields, "event $name")?
+        events.push(EventDef { name: move name, tag: tag, fields: move fields, doc: normalize_doc(ev.doc ?? "") })
+    }
+
+    let by_name = if map is .Some(m) { index_map(m)? } else { Map.new<str, u64>() }
+    let widgets: Vec<WidgetDef> = []
+    // 1..=4 are the structural node kinds built into `BWT1`.
+    let widget_tags: Set<u64> = Set.new<u64>()
+    for t in 1u64..=4u64 { let _ = widget_tags.insert(t) }
+    for w in raw.widgets {
+        widgets.push(parse_widget(mut n, mut widget_tags, enums, w, map, by_name)?)
+    }
+
+    let module: Option<ModuleDef> = .None
+    if raw.module is .Some(m) { module = .Some(parse_module(mut n, m)?) }
+
+    BridgeSchema {
+        package: raw.package.trim()
+        blood_namespace: raw.blood_namespace.trim()
+        rust_module_doc: normalize_doc(raw.rust_module_doc ?? "")
+        enums: move enums
+        records: move records
+        rpcs: move rpcs
+        events: move events
+        widgets: move widgets
+        module: move module
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filtered map snapshot
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct SnapshotEntry {
+    name: str
+    kind: str
+    visibility: str
+    file: str
+    doc: str
+    sig: str
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    schema_version: u64
+    package: str
+    count: u64
+    sigs: Vec<SnapshotEntry>
+}
+
+/// Deterministic JSON snapshot of just the `pub fn` metadata `schema` refers to, so CI can
+/// check generated code without loading the widget packages.
+pub fn filtered_map(schema: BridgeSchema, map: BloodMap) -> str fails { BindgenError } {
+    let by_name = index_map(map)?
+    let names: Vec<str> = []
+    for w in schema.widgets {
+        if by_name.contains(w.blood_fn) && !names.contains(w.blood_fn) { names.push(w.blood_fn.clone()) }
+    }
+    names.sort()
+    let sigs: Vec<SnapshotEntry> = []
+    for name in names {
+        if by_name.lookup(name) is .Some(at) {
+            let e = map.sigs[at]
+            sigs.push(SnapshotEntry {
+                name: name.clone()
+                kind: "fn"
+                visibility: "pub"
+                file: slashes(e.file ?? "")
+                doc: normalize_doc(e.doc ?? "")
+                sig: normalize_doc(e.sig ?? "")
+            })
+        }
+    }
+    let out = std.json.encode_pretty(Snapshot {
+        schema_version: 1
+        package: schema.package.clone()
+        count: sigs.len()
+        sigs: move sigs
+    })
+    out.push("\n")
+    out
+}

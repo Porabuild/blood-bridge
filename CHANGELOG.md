@@ -4,6 +4,31 @@ All notable changes to `blood-bridge` and `blood-bindgen` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - Unreleased
+
+### Changed
+
+- `examples/counter` answers `QueryState` with the current event count instead of the last frame's, and refuses a malformed `QueryState` request. It opens with full motion instead of reduced.
+- **Breaking:** `blood-bindgen` is now written in Blood (`blood/bindgen`) and no longer needs Python. Options and generated code are unchanged, apart from the fix below. `blood-bindgen generate` exits `2` (was `1`) on invalid input.
+- Releases attach `blood-bindgen` binaries for Linux x64, macOS arm64, and Windows x64 instead of a Python wheel and sdist.
+
+### Added
+
+- `blood-bindgen generate --exports-out` writes all 23 `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
+- RPCs can be marked `"read_only": true`: their handlers cannot change the model, and answering them does not redraw.
+- `blood_bridge`: `BridgeHost.invalidate`, `BridgeHost.write_current_header`, `write_reply`, and `RpcOutcome`.
+- `blood_bindgen` can be fetched as a Blood package, so projects can pin the generator in `package.lock`.
+- `blood/bindgen_fixture`: generated code for a schema covering every generator feature, compiled and round-tripped in both Blood and Rust.
+
+### Fixed
+
+- Generated `RpcClient` methods with short names now pass `cargo fmt --check`.
+- Documentation listed 20 C-ABI exports; there are 23.
+
+### Removed
+
+- The Python package `tools/blood-bindgen`.
+
 ## [0.1.2] - 2026-12-29
 
 ### Added

@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["blood/bridge", "examples/counter/blood"]
+    members: ["blood/bridge", "blood/bindgen", "blood/bindgen_cli", "blood/bindgen_fixture", "examples/counter/blood"]
 }

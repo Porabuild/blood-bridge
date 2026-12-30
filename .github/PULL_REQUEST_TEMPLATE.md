@@ -10,6 +10,6 @@
 ## Verification
 
 - [ ] `python scripts/check_versions.py`
-- [ ] `python -m unittest discover -s tools/blood-bindgen/tests -v`
 - [ ] Blood check, lint (`0` findings), guarded tests & `examples/counter`
+- [ ] `blood-bindgen ... --check` for `examples/counter` and `blood/bindgen_fixture`
 - [ ] Rust `fmt`, `clippy -D warnings`, `test --locked`, `doc -D warnings`

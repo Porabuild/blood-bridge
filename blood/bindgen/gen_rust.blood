@@ -1,0 +1,580 @@
+/// Rust emitter: codecs, RPC client, event enum, and widget builders targeting `blood_bridge`.
+/// Output is rustfmt-stable, so short items stay on one line up to rustfmt's width limits.
+namespace blood_bindgen
+
+/// rustfmt `max_width`.
+priv const MAX_WIDTH: u64 = 100
+/// rustfmt `struct_lit_width`.
+priv const STRUCT_LIT_WIDTH: u64 = 18
+
+priv fn rust_type(ty: Type) -> str {
+    match ty {
+        .Scalar { scalar } => match scalar {
+            .Str => "String"
+            .Bytes => "Vec<u8>"
+            _ => scalar_name(scalar)
+        }
+        .Enum { name } => name.clone()
+        .Record { name } => name.clone()
+        .Option { inner } => "Option<${rust_type(inner.view())}>"
+        .List { inner } => "Vec<${rust_type(inner.view())}>"
+    }
+}
+
+/// Whether setters take `impl Into<T>` for `ty` instead of `T`.
+priv fn takes_into(ty: Type) -> bool {
+    match ty {
+        .Scalar { scalar } => scalar == .Str || scalar == .Bytes
+        .List { .. } => true
+        _ => false
+    }
+}
+
+priv fn rust_param_type(ty: Type) -> str {
+    if takes_into(ty) { "impl Into<${rust_type(ty)}>" } else { rust_type(ty) }
+}
+
+priv fn rust_param_value(ty: Type, param: str) -> str {
+    if takes_into(ty) { "$param.into()" } else { param.clone() }
+}
+
+priv fn rust_default(s: BridgeSchema, f: FieldDef) -> str {
+    match f.ty {
+        .Scalar { scalar } => match scalar {
+            .Bool => if f.default is .Bool { value: true } { "true" } else { "false" }
+            .U8 | .U16 | .U32 | .I32 | .U64 | .I64 => int_digits(f.default)
+            .F32 | .F64 => float_digits(f.default)
+            .Str => {
+                if f.default is .Str { value } {
+                    if !value.is_empty() { return "${quote(value)}.to_owned()" }
+                }
+                "String::new()"
+            }
+            .Bytes => "Vec::new()"
+        }
+        .Enum { name } => "$name::${default_variant(s, name, f.default)}"
+        .Record { name } => "$name::default()"
+        .Option { .. } => "None"
+        .List { .. } => "Vec::new()"
+    }
+}
+
+/// Whether `#[derive(Default)]` already yields this field's default.
+priv fn is_derived_default(s: BridgeSchema, f: FieldDef) -> bool {
+    match f.default {
+        .Absent => true
+        .Bool { value } => !value
+        .Int { digits } => digits == "0"
+        .Float { value } => value == 0.0
+        .Str { value } => value.is_empty()
+        .Variant { name } => match f.ty {
+            .Enum { name: enum_name } => name == default_variant(s, enum_name, .Absent)
+            _ => true
+        }
+    }
+}
+
+/// Emit `call(args, |w, item| body);`, on one line when a single-statement body fits.
+priv fn push_closure_call(mut out: Vec<str>, pad: str, head: str, item: str, body: Vec<str>) {
+    if body.len() == 1 {
+        let one = "$pad$head, |w, $item| ${body[0].trim().trim_matches(";")});"
+        if one.len() <= MAX_WIDTH {
+            out.push(move one)
+            return
+        }
+    }
+    out.push("$pad$head, |w, $item| {")
+    for line in body { out.push(line.clone()) }
+    out.push("${pad}});")
+}
+
+/// Emit encoding statements for `expr`: an owned place, or a `&T` when `by_ref`.
+priv fn push_rust_encode(mut out: Vec<str>, ty: Type, expr: str, w: str, pad: str, by_ref: bool, depth: u64) {
+    match ty {
+        .Scalar { scalar } => {
+            let arg = if scalar == .Str || scalar == .Bytes {
+                if by_ref { expr.clone() } else { "&$expr" }
+            } else {
+                if by_ref { "*$expr" } else { expr.clone() }
+            }
+            out.push("$pad$w.write_${scalar_name(scalar)}($arg);")
+        }
+        .Enum { .. } => { out.push("$pad$w.write_u8($expr.to_u8());") }
+        .Record { .. } => { out.push("$pad$expr.encode($w);") }
+        .Option { inner } => {
+            let v = "v_$depth"
+            let body: Vec<str> = []
+            push_rust_encode(mut body, inner.view(), v, "w", "$pad    ", true, depth + 1)
+            push_closure_call(mut out, pad, "$w.write_opt($expr.as_ref()", v, body)
+        }
+        .List { inner } => {
+            let item = "item_$depth"
+            let body: Vec<str> = []
+            push_rust_encode(mut body, inner.view(), item, "w", "$pad    ", true, depth + 1)
+            let slice = if by_ref { expr.clone() } else { "&$expr" }
+            push_closure_call(mut out, pad, "$w.write_slice($slice", item, body)
+        }
+    }
+}
+
+/// A Rust expression of type `Option<T>` that reads `ty` from `r`.
+priv fn rust_decode_expr(ty: Type, r: str, depth: u64) -> str {
+    match ty {
+        .Scalar { scalar } => match scalar {
+            .Str => "$r.read_string()"
+            .Bytes => "$r.read_bytes().map(<[u8]>::to_vec)"
+            _ => "$r.read_${scalar_name(scalar)}()"
+        }
+        .Enum { name } => "$r.read_u8().and_then($name::from_u8)"
+        .Record { name } => "$name::decode($r)"
+        .Option { inner } => "$r.read_opt(|rd_$depth| ${rust_decode_expr(inner.view(), "rd_$depth", depth + 1)})"
+        .List { inner } => "$r.read_vec(|rd_$depth| ${rust_decode_expr(inner.view(), "rd_$depth", depth + 1)})"
+    }
+}
+
+priv fn push_rust_default_impl(mut out: Vec<str>, s: BridgeSchema, name: str, fields: Vec<FieldDef>) {
+    let pairs: Vec<str> = []
+    let simple = true
+    for f in fields {
+        let v = rust_default(s, f)
+        if v.contains("(") || v.contains("::") || v.contains("\"") { simple = false }
+        pairs.push("${f.name}: $v")
+    }
+    let body = std.text.join(pairs, ", ")
+    out.push("impl Default for $name {")
+    out.push("    fn default() -> Self {")
+    if simple && body.len() <= STRUCT_LIT_WIDTH {
+        out.push("        Self { $body }")
+    } else {
+        out.push("        Self {")
+        for p in pairs { out.push("            $p,") }
+        out.push("        }")
+    }
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_rust_struct(mut out: Vec<str>, s: BridgeSchema, name: str, fields: Vec<FieldDef>, doc: str) {
+    let derived = true
+    for f in fields {
+        if !is_derived_default(s, f) { derived = false }
+    }
+    out.push("/// ${or_else(doc, name)}")
+    out.push(if derived {
+        "#[derive(Clone, Debug, Default, PartialEq)]"
+    } else {
+        "#[derive(Clone, Debug, PartialEq)]"
+    })
+    if fields.is_empty() {
+        out.push("pub struct $name {}")
+    } else {
+        out.push("pub struct $name {")
+        for f in fields {
+            if !f.doc.is_empty() { out.push("    /// ${f.doc}") }
+            out.push("    pub ${f.name}: ${rust_type(f.ty)},")
+        }
+        out.push("}")
+    }
+    out.push("")
+    if !derived { push_rust_default_impl(mut out, s, name, fields) }
+
+    out.push("impl $name {")
+    out.push("    /// Encode into a little-endian [`blood_bridge::BinWriter`].")
+    out.push("    pub fn encode(&self, bin_w: &mut blood_bridge::BinWriter) {")
+    if fields.is_empty() { out.push("        let _ = bin_w;") }
+    for f in fields { push_rust_encode(mut out, f.ty, "self.${f.name}", "bin_w", "        ", false, 0) }
+    out.push("    }")
+    out.push("")
+    out.push("    /// Encode to a freshly allocated byte vector.")
+    out.push("    #[must_use]")
+    out.push("    pub fn to_bytes(&self) -> Vec<u8> {")
+    out.push("        let mut bin_w = blood_bridge::BinWriter::new();")
+    out.push("        self.encode(&mut bin_w);")
+    out.push("        bin_w.into_bytes()")
+    out.push("    }")
+    out.push("")
+    out.push("    /// Decode from a little-endian [`blood_bridge::BinReader`].")
+    out.push("    #[must_use]")
+    out.push("    pub fn decode(bin_r: &mut blood_bridge::BinReader<'_>) -> Option<Self> {")
+    if fields.is_empty() {
+        out.push("        let _ = bin_r;")
+        out.push("        Some(Self {})")
+    } else {
+        let names: Vec<str> = []
+        for f in fields {
+            let expr = rust_decode_expr(f.ty, "bin_r", 0)
+            let one = "        let ${f.name} = $expr?;"
+            if one.len() <= MAX_WIDTH {
+                out.push(move one)
+            } else {
+                out.push("        let ${f.name} =")
+                out.push("            $expr?;")
+            }
+            names.push(f.name.clone())
+        }
+        let joined = std.text.join(names, ", ")
+        if joined.len() <= STRUCT_LIT_WIDTH {
+            out.push("        Some(Self { $joined })")
+        } else {
+            out.push("        Some(Self {")
+            for n in names { out.push("            $n,") }
+            out.push("        })")
+        }
+    }
+    out.push("    }")
+    out.push("")
+    out.push("    /// Decode directly from a complete byte slice (rejecting trailing bytes).")
+    out.push("    #[must_use]")
+    out.push("    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {")
+    out.push("        let mut bin_r = blood_bridge::BinReader::new(bytes);")
+    out.push("        let out = Self::decode(&mut bin_r)?;")
+    out.push("        bin_r.is_eof().then_some(out)")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_rust_enum(mut out: Vec<str>, e: EnumDef) {
+    out.push("/// ${or_else(e.doc, e.name)}")
+    out.push("#[repr(u8)]")
+    out.push("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]")
+    out.push("pub enum ${e.name} {")
+    for i in 0..e.variants.len() {
+        let v = e.variants[i]
+        if !v.doc.is_empty() { out.push("    /// ${v.doc}") }
+        if i == 0 { out.push("    #[default]") }
+        out.push("    ${v.name} = ${v.tag},")
+    }
+    out.push("}")
+    out.push("")
+    out.push("impl ${e.name} {")
+    out.push("    #[must_use]")
+    out.push("    pub const fn to_u8(self) -> u8 {")
+    out.push("        self as u8")
+    out.push("    }")
+    out.push("")
+    out.push("    #[must_use]")
+    out.push("    pub const fn from_u8(tag: u8) -> Option<Self> {")
+    out.push("        match tag {")
+    for v in e.variants { out.push("            ${v.tag} => Some(Self::${v.name}),") }
+    out.push("            _ => None,")
+    out.push("        }")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn builder_param(field: str) -> str {
+    if field == "action_id" || field == "props" { "field_$field" } else { field.clone() }
+}
+
+priv fn builder_setter(field: str) -> str {
+    match field {
+        "key" | "action_id" | "new" | "push" | "into_tree" | "props" => "with_$field"
+        _ => field.clone()
+    }
+}
+
+priv fn push_builder_new(mut out: Vec<str>, w: WidgetDef) {
+    let props = "${w.name}Props"
+    let params: Vec<str> = []
+    let inits: Vec<str> = []
+    if w.interactive { params.push("action_id: u32") }
+    for f in w.fields {
+        if f.required {
+            let p = builder_param(f.name)
+            params.push("$p: ${rust_param_type(f.ty)}")
+            let value = rust_param_value(f.ty, p)
+            inits.push(if value == f.name { value.clone() } else { "${f.name}: $value" })
+        }
+    }
+    out.push("    /// Create a new `${w.name}Builder`.")
+    let one = "    pub fn new(${std.text.join(params, ", ")}) -> Self {"
+    if one.len() <= MAX_WIDTH {
+        out.push(move one)
+    } else {
+        out.push("    pub fn new(")
+        for p in params { out.push("        $p,") }
+        out.push("    ) -> Self {")
+    }
+    if inits.is_empty() {
+        out.push("        let built_props = $props::default();")
+    } else {
+        out.push("        let built_props = $props {")
+        for i in inits { out.push("            $i,") }
+        if inits.len() < w.fields.len() { out.push("            ..$props::default()") }
+        out.push("        };")
+    }
+    out.push("        Self {")
+    out.push(if w.interactive { "            action_id," } else { "            action_id: 0," })
+    out.push("            key: String::new(),")
+    out.push("            props: built_props,")
+    out.push("        }")
+    out.push("    }")
+    out.push("")
+}
+
+priv fn push_builder_setter(mut out: Vec<str>, f: FieldDef) {
+    let name = builder_setter(f.name)
+    let ty = rust_param_type(f.ty)
+    if !f.doc.is_empty() { out.push("    /// ${f.doc}") }
+    let one = "    pub fn $name(mut self, value: $ty) -> Self {"
+    if one.len() <= MAX_WIDTH {
+        out.push(move one)
+    } else {
+        out.push("    pub fn $name(")
+        out.push("        mut self,")
+        out.push("        value: $ty,")
+        out.push("    ) -> Self {")
+    }
+    out.push("        self.props.${f.name} = ${rust_param_value(f.ty, "value")};")
+    out.push("        self")
+    out.push("    }")
+    out.push("")
+}
+
+priv fn push_rust_builder(mut out: Vec<str>, w: WidgetDef) {
+    let props = "${w.name}Props"
+    let builder = "${w.name}Builder"
+    let zero_arg = !w.interactive
+    for f in w.fields {
+        if f.required { zero_arg = false }
+    }
+    out.push("/// ${or_else(w.doc, "Fluent builder for `${w.name}`.")}")
+    if !w.blood_fn.is_empty() {
+        let loc = if w.blood_file.is_empty() { "" } else { " (`${w.blood_file}`)" }
+        out.push("///")
+        out.push("/// Generated from Blood `${w.blood_fn}`$loc.")
+    }
+    if !w.blood_sig.is_empty() { out.push("/// Blood signature: `${w.blood_sig}`") }
+    out.push("#[must_use]")
+    out.push(if zero_arg {
+        "#[derive(Clone, Debug, Default, PartialEq)]"
+    } else {
+        "#[derive(Clone, Debug, PartialEq)]"
+    })
+    out.push("pub struct $builder {")
+    out.push("    action_id: u32,")
+    out.push("    key: String,")
+    out.push("    props: $props,")
+    out.push("}")
+    out.push("")
+    out.push("impl $builder {")
+    push_builder_new(mut out, w)
+    out.push("    /// Assign an explicit stable widget key (empty falls back to deterministic tag+action key).")
+    out.push("    pub fn key(mut self, key: impl Into<String>) -> Self {")
+    out.push("        self.key = key.into();")
+    out.push("        self")
+    out.push("    }")
+    out.push("")
+    if !w.interactive {
+        out.push("    /// Optionally bind an action identifier for interaction events.")
+        out.push("    pub fn action_id(mut self, action_id: u32) -> Self {")
+        out.push("        self.action_id = action_id;")
+        out.push("        self")
+        out.push("    }")
+        out.push("")
+    }
+    for f in w.fields { push_builder_setter(mut out, f) }
+    out.push("    /// Borrow the underlying typed properties struct.")
+    out.push("    #[must_use]")
+    out.push("    pub fn props(&self) -> &$props {")
+    out.push("        &self.props")
+    out.push("    }")
+    out.push("")
+    out.push("    /// Lower this widget node into a [`blood_bridge::WidgetTree`] under `parent`.")
+    out.push("    pub fn push(")
+    out.push("        self,")
+    out.push("        tree: &mut blood_bridge::WidgetTree,")
+    out.push("        parent: blood_bridge::NodeId,")
+    out.push("    ) -> blood_bridge::NodeId {")
+    out.push("        let props = self.props;")
+    out.push("        let kind = KIND_${to_screaming_snake(w.name)};")
+    out.push("        tree.push_node(parent, kind, self.action_id, &self.key, |w| {")
+    out.push("            props.encode(w);")
+    out.push("        })")
+    out.push("    }")
+    out.push("")
+    out.push("    /// Build a standalone single-widget [`blood_bridge::WidgetTree`] for Mode B embedding.")
+    out.push("    #[must_use]")
+    out.push("    pub fn into_tree(self) -> blood_bridge::WidgetTree {")
+    out.push("        let mut tree = blood_bridge::WidgetTree::new();")
+    out.push("        let _ = self.push(&mut tree, blood_bridge::NodeId::ROOT);")
+    out.push("        tree")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_rust_client(mut out: Vec<str>, rpcs: Vec<RpcDef>) {
+    out.push("/// Typed Mode A RPC client helpers bound to a [`blood_bridge::BridgeSession`].")
+    out.push("pub struct RpcClient<'a> {")
+    out.push("    session: &'a mut blood_bridge::BridgeSession,")
+    out.push("}")
+    out.push("")
+    out.push("impl<'a> RpcClient<'a> {")
+    out.push("    /// Wrap an open [`blood_bridge::BridgeSession`].")
+    out.push("    pub fn new(session: &'a mut blood_bridge::BridgeSession) -> Self {")
+    out.push("        Self { session }")
+    out.push("    }")
+    for r in rpcs {
+        out.push("")
+        out.push("    /// ${or_else(r.doc, "Invoke RPC `${r.name}`.")}")
+        let name = to_snake_case(r.name)
+        let result = "Result<${r.name}Reply, blood_bridge::BridgeError>"
+        let one = "    pub fn $name(&mut self, req: &${r.name}Request) -> $result {"
+        if one.len() <= MAX_WIDTH {
+            out.push(move one)
+        } else {
+            out.push("    pub fn $name(")
+            out.push("        &mut self,")
+            out.push("        req: &${r.name}Request,")
+            out.push("    ) -> $result {")
+        }
+        out.push("        let op = RPC_${to_screaming_snake(r.name)};")
+        out.push("        let req_bytes = req.to_bytes();")
+        out.push("        let reply_bytes = self.session.rpc(op, &req_bytes)?;")
+        out.push("        let err = blood_bridge::BridgeError::MalformedReply { op };")
+        out.push("        ${r.name}Reply::from_bytes(&reply_bytes).ok_or(err)")
+        out.push("    }")
+    }
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_rust_module_event(mut out: Vec<str>, events: Vec<EventDef>) {
+    out.push("/// Decoded semantic module event emitted by Blood.")
+    out.push("#[derive(Clone, Debug, PartialEq)]")
+    out.push("pub enum ModuleEvent {")
+    for ev in events {
+        out.push("    /// ${or_else(ev.doc, ev.name)}")
+        out.push("    ${ev.name} {")
+        out.push("        action_id: u32,")
+        out.push("        payload: ${ev.name}Event,")
+        out.push("    },")
+    }
+    out.push("    /// Forward-compatible fallback for unrecognized event tags.")
+    out.push("    Unknown(blood_bridge::BridgeEvent),")
+    out.push("}")
+    out.push("")
+    out.push("impl ModuleEvent {")
+    out.push("    /// Decode a raw [`blood_bridge::BridgeEvent`] into a typed [`ModuleEvent`].")
+    out.push("    #[must_use]")
+    out.push("    pub fn decode(ev: &blood_bridge::BridgeEvent) -> Option<Self> {")
+    out.push("        match ev.tag {")
+    for ev in events {
+        out.push("            EV_${to_screaming_snake(ev.name)} => Some(Self::${ev.name} {")
+        out.push("                action_id: ev.action_id,")
+        out.push("                payload: ${ev.name}Event::from_bytes(&ev.payload)?,")
+        out.push("            }),")
+    }
+    out.push("            _ => Some(Self::Unknown(ev.clone())),")
+    out.push("        }")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_rust_catalog(mut out: Vec<str>, widgets: Vec<WidgetDef>) {
+    out.push("/// Static catalog metadata for a generated Mode B widget.")
+    out.push("#[derive(Clone, Copy, Debug, PartialEq, Eq)]")
+    out.push("pub struct WidgetMeta {")
+    out.push("    pub name: &'static str,")
+    out.push("    pub tag: u16,")
+    out.push("    pub family: &'static str,")
+    out.push("    pub blood_fn: &'static str,")
+    out.push("    pub blood_file: &'static str,")
+    out.push("    pub interactive: bool,")
+    out.push("    pub container: bool,")
+    out.push("    pub overlay: bool,")
+    out.push("}")
+    out.push("")
+    out.push("/// Complete compile-time widget registry emitted from the schema.")
+    out.push("pub const WIDGET_CATALOG: &[WidgetMeta] = &[")
+    for w in widgets {
+        out.push("    WidgetMeta {")
+        out.push("        name: ${quote(w.name)},")
+        out.push("        tag: KIND_${to_screaming_snake(w.name)},")
+        out.push("        family: ${quote(w.family)},")
+        out.push("        blood_fn: ${quote(w.blood_fn)},")
+        out.push("        blood_file: ${quote(w.blood_file)},")
+        out.push("        interactive: ${w.interactive},")
+        out.push("        container: ${w.container},")
+        out.push("        overlay: ${w.overlay},")
+        out.push("    },")
+    }
+    out.push("];")
+    out.push("")
+}
+
+priv fn push_rust_facade(mut out: Vec<str>, s: BridgeSchema) {
+    let uses: Vec<str> = ["    pub use super::WIDGET_CATALOG;", "    pub use super::WidgetMeta;"]
+    if !s.events.is_empty() { uses.push("    pub use super::ModuleEvent;") }
+    for e in s.enums { uses.push("    pub use super::${e.name};") }
+    for r in s.records { uses.push("    pub use super::${r.name};") }
+    for ev in s.events { uses.push("    pub use super::${ev.name}Event;") }
+    for w in s.widgets {
+        uses.push("    pub use super::${w.name}Builder as ${w.name};")
+        uses.push("    pub use super::${w.name}Props;")
+    }
+    uses.sort()
+    out.push("/// Thin component-name facade re-exporting every generated widget builder,")
+    out.push("/// prop record, enum, event, and catalog entry under its canonical name.")
+    out.push("pub mod facade {")
+    for u in uses { out.push(u.clone()) }
+    out.push("}")
+    out.push("")
+}
+
+/// Generate the Rust half of `schema`'s protocol.
+pub fn generate_rust(schema: BridgeSchema) -> str {
+    let out: Vec<str> = [
+        "// @generated by blood-bindgen. Do not edit manually."
+        "//! ${schema.rust_module_doc}"
+        ""
+    ]
+    if !schema.rpcs.is_empty() {
+        for r in schema.rpcs {
+            out.push("/// ${or_else(r.doc, "RPC operation tag for `${r.name}`.")}")
+            out.push("pub const RPC_${to_screaming_snake(r.name)}: u32 = ${r.op};")
+        }
+        out.push("")
+    }
+    if !schema.events.is_empty() {
+        for ev in schema.events {
+            out.push("/// ${or_else(ev.doc, "Event tag for `${ev.name}`.")}")
+            out.push("pub const EV_${to_screaming_snake(ev.name)}: u32 = ${ev.tag};")
+        }
+        out.push("")
+    }
+    if !schema.widgets.is_empty() {
+        for w in schema.widgets {
+            out.push("/// ${or_else(w.doc, "Widget kind tag for `${w.name}`.")}")
+            out.push("pub const KIND_${to_screaming_snake(w.name)}: u16 = ${w.tag};")
+        }
+        out.push("")
+    }
+    for e in schema.enums { push_rust_enum(mut out, e) }
+    for r in schema.records { push_rust_struct(mut out, schema, r.name, r.fields, r.doc) }
+    for r in schema.rpcs {
+        push_rust_struct(mut out, schema, "${r.name}Request", r.request, "Request payload for RPC `${r.name}`.")
+        push_rust_struct(mut out, schema, "${r.name}Reply", r.reply, "Reply payload for RPC `${r.name}`.")
+    }
+    if !schema.rpcs.is_empty() { push_rust_client(mut out, schema.rpcs) }
+    for ev in schema.events {
+        let doc = or_else(ev.doc, "Payload for event `${ev.name}`.")
+        push_rust_struct(mut out, schema, "${ev.name}Event", ev.fields, doc)
+    }
+    if !schema.events.is_empty() { push_rust_module_event(mut out, schema.events) }
+    for w in schema.widgets {
+        let doc = or_else(w.doc, "Typed properties for `${w.name}`.")
+        push_rust_struct(mut out, schema, "${w.name}Props", w.fields, doc)
+        push_rust_builder(mut out, w)
+    }
+    if !schema.widgets.is_empty() {
+        push_rust_catalog(mut out, schema.widgets)
+        push_rust_facade(mut out, schema)
+    }
+    finish_file(out)
+}

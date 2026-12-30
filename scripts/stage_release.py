@@ -42,11 +42,12 @@ def build_release_notes(version: str) -> str:
         f'blood-bridge-rune = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
         f'blood-bridge-gpui = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
         "```\n\n"
-        "### `blood-bindgen` (Python 3.11+)\n\n"
-        "```sh\n"
-        f'python -m pip install --no-deps "git+https://github.com/Porabuild/blood-bridge.git@{tag}#subdirectory=tools/blood-bindgen"\n'
+        "### `blood-bindgen`\n\n"
+        "Download the archive for your platform below, or add the generator to a Blood workspace:\n\n"
+        "```blood\n"
+        f'Dep {{ name: "blood_bindgen", source: .Git {{ url: "https://github.com/Porabuild/blood-bridge.git", tag: "{tag}", path: "blood/bindgen" }}, caps: [.Fs, .Process, .Stdio] }}\n'
         "```\n\n"
-        "Verify downloaded assets (`blood_bindgen` wheel/sdist and `blood_bridge.h`) against `SHA256SUMS.txt`.\n"
+        "The binaries are not code-signed. Verify downloaded assets against `SHA256SUMS.txt`.\n"
     )
 
 
@@ -65,8 +66,9 @@ def main() -> int:
 
     dist = args.dist.resolve()
     expected = {
-        f"blood_bindgen-{version}-py3-none-any.whl",
-        f"blood_bindgen-{version}.tar.gz",
+        "blood-bindgen-linux-x64.tar.gz",
+        "blood-bindgen-macos-arm64.tar.gz",
+        "blood-bindgen-windows-x64.zip",
         "blood_bridge.h",
     }
     found = {p.name for p in dist.iterdir() if p.is_file()}

@@ -1,0 +1,188 @@
+/// Tests for the schema loader, literal formatting, and command line.
+/// `blood/bindgen_fixture` covers the generated code itself.
+namespace blood_bindgen
+
+priv const HEAD: str = "\"package\": \"demo\", \"blood_namespace\": \"demo\""
+
+/// The error for schema members `body`, or "" when they are accepted.
+priv fn refusal(body: str, map: Option<BloodMap>) -> str {
+    try {
+        let _ = parse_schema("{$HEAD, $body}", map)?
+        ""
+    } catch { BindgenError { message } => message }
+}
+
+priv fn field_refusal(field: str) -> str {
+    refusal("\"enums\": [{\"name\": \"Tone\", \"variants\": [{\"name\": \"Calm\"}]}], \"records\": [{\"name\": \"Rec\", \"fields\": [$field]}]", .None)
+}
+
+test "case conversion keeps acronyms and digits together" {
+    assert to_snake_case("SetFilter") == "set_filter"
+    assert to_snake_case("HTTPServer") == "http_server"
+    assert to_snake_case("getHTTPResponseCode2X") == "get_http_response_code2_x"
+    assert to_snake_case("ID") == "id"
+    assert to_snake_case("a") == "a"
+    assert to_snake_case("") == ""
+    assert to_screaming_snake("RowActivated") == "ROW_ACTIVATED"
+}
+
+test "docs collapse to one line, including Unicode spaces" {
+    assert normalize_doc("  Two\n lines\t here \u{a0}\u{3000}end ") == "Two lines here end"
+    assert normalize_doc(" \n ") == ""
+    assert normalize_doc("Привіт  🌸") == "Привіт 🌸"
+}
+
+test "float literals round-trip and always read as floats" {
+    assert float_literal(120.0) == "120.0"
+    assert float_literal(0.1) == "0.1"
+    assert float_literal(-0.0) == "0.0"
+    assert float_literal(1e16) == "1e+16"
+    assert float_literal(0.00001) == "1e-05"
+    assert float_literal(1.5e300) == "1.5e+300"
+}
+
+test "schema enrichment takes docs, file, and signature from the Blood map" {
+    let map = parse_map("{\"sigs\": [{\"name\": \"m.b\", \"kind\": \"fn\", \"visibility\": \"pub\", \"file\": \"a\\\\b.blood\", \"doc\": \"From  map.\", \"sig\": \"pub fn b()\", \"line\": 3}]}")?
+    let s = parse_schema("{$HEAD, \"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"doc\": \"Old.\", \"blood_fn\": \"m.b\"}]}", .Some(map))?
+    assert s.widgets[0].doc == "From map."
+    assert s.widgets[0].blood_file == "a/b.blood"
+    assert s.widgets[0].blood_sig == "pub fn b()"
+}
+
+test "invalid schemas are refused with a message that names the problem" {
+    assert refusal("\"schema_version\": 2", .None).contains("Unsupported schema_version: 2")
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 1}]", .None).contains("collides with a reserved")
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 70000}]", .None).contains("1..=65535")
+    assert refusal("\"rpcs\": [{\"name\": \"New\", \"op\": 1}]", .None).contains("reserved RPC")
+    assert refusal("\"rpcs\": [{\"name\": \"A\", \"op\": 0}]", .None).contains("got 0")
+    assert refusal("\"events\": [{\"name\": \"A\", \"tag\": 1}, {\"name\": \"B\", \"tag\": 1}]", .None).contains("collides")
+    assert refusal("\"enums\": [{\"name\": \"E\", \"variants\": []}]", .None).contains("at least one variant")
+    assert refusal("\"records\": [{\"name\": \"R\", \"fields\": []}]", .None).contains("at least one field")
+    // A widget and an enum cannot share a name in the Rust facade.
+    assert refusal("\"enums\": [{\"name\": \"E\", \"variants\": [{\"name\": \"A\"}]}], \"widgets\": [{\"name\": \"E\", \"tag\": 10}]", .None).contains("collision")
+    assert refusal("\"records\": [{\"name\": \"R\", \"fields\": [{\"name\": \"next\", \"type\": \"option<S>\"}]}, {\"name\": \"S\", \"fields\": [{\"name\": \"back\", \"type\": \"vec<R>\"}]}]", .None).contains("Recursive record cycle")
+    let empty = BloodMap {}
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"blood_fn\": \"m.b\"}]", .Some(empty)).contains("missing from blood --json map")
+    let not_fn = parse_map("{\"sigs\": [{\"name\": \"m.b\", \"kind\": \"struct\", \"visibility\": \"pub\"}]}")?
+    assert refusal("\"widgets\": [{\"name\": \"Btn\", \"tag\": 10, \"blood_fn\": \"m.b\"}]", .Some(not_fn)).contains("missing from blood --json map")
+}
+
+test "invalid fields and defaults are refused" {
+    assert field_refusal("{\"name\": \"ok\", \"type\": \"Tone\", \"default\": \"Calm\"}") == ""
+    assert field_refusal("{\"name\": \"virtual\", \"type\": \"bool\"}").contains("Reserved")
+    assert field_refusal("{\"name\": \"1a\", \"type\": \"bool\"}").contains("Invalid identifier")
+    assert field_refusal("{\"name\": \"__bg_a\", \"type\": \"bool\"}").contains("__bg_")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"bool\"}, {\"name\": \"a\", \"type\": \"bool\"}").contains("Duplicate field")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"vec<nope>\"}").contains("Unknown schema type")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"Tone\", \"default\": \"Loud\"}").contains("invalid default")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"u8\", \"default\": 256}").contains("in range")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"u8\", \"default\": 1.0}").contains("in range")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"i32\", \"default\": -2147483649}").contains("in range")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"bool\", \"default\": 1}").contains("must be boolean")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"f32\", \"default\": \"1\"}").contains("finite number")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"bytes\", \"default\": \"x\"}").contains("not supported")
+    assert field_refusal("{\"name\": \"a\", \"type\": \"vec<u8>\", \"default\": 1}").contains("composite")
+}
+
+priv const DEMO: str = "{\"package\": \"demo\", \"blood_namespace\": \"demo\", \"rpcs\": [{\"name\": \"Ping\", \"op\": 1}]}"
+
+priv fn demo_args(more: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["generate", "--schema", "/w/s.json", "--blood-out", "/w/gen/p.blood", "--rust-out", "/w/gen/p.rs"]
+    for m in more { args.push(m.clone()) }
+    args
+}
+
+test "generate writes outputs, --check passes, then reports drift without writing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/s.json", DEMO)?
+        assert run(demo_args(["--check"])) == 1u8
+        assert !std.sys.Fs.exists("/w/gen/p.rs")?
+        assert run(demo_args([])) == 0u8
+        assert run(demo_args(["--check"])) == 0u8
+
+        // A CRLF checkout of the same content is not drift.
+        let text = std.sys.Fs.read_text("/w/gen/p.rs")?
+        std.sys.write_text("/w/gen/p.rs", text.replace("\n", "\r\n"))?
+        assert run(demo_args(["--check"])) == 0u8
+
+        std.sys.write_text("/w/gen/p.rs", "$text\n// drift\n")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(demo_args(["--check"])) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("DRIFT: /w/gen/p.rs")
+        assert std.sys.Fs.read_text("/w/gen/p.rs")?.contains("// drift")
+    }
+}
+
+test "bad input and usage exit 2 and leave outputs alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert run(demo_args([])) == 2u8
+        std.sys.write_text("/w/s.json", "{\"package\": ")?
+        assert run(demo_args([])) == 2u8
+        std.sys.write_text("/w/s.json", DEMO)?
+        assert run(["generate", "--schema", "/w/s.json"]) == 2u8
+        assert run(demo_args(["--map", "a", "--blood", "b"])) == 2u8
+        assert run(demo_args(["--map-out", "/w/m.json"])) == 2u8
+        assert run(demo_args(["--nope"])) == 2u8
+        assert !std.sys.Fs.exists("/w/gen/p.rs")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("mutually exclusive")
+    }
+}
+
+priv fn module_refusal(members: str) -> str {
+    refusal("\"rpcs\": [{\"name\": \"Ping\", \"op\": 1}], \"module\": {\"model\": \"M\", \"msg\": \"Msg\", \"draw\": \"view.draw\", \"update\": \"on\"$members}", .None)
+}
+
+test "module blocks are validated, and misspelled keys are refused" {
+    assert module_refusal("") == ""
+    assert module_refusal(", \"hooks\": {\"create\": \"app.open\"}") == ""
+    assert module_refusal(", \"hooks\": {\"config\": \"f\"}").contains("config")
+    assert module_refusal(", \"drawgpu\": \"f\"").contains("drawgpu")
+    assert module_refusal(", \"hooks\": {\"step\": \"\"}").contains("module.hooks.step")
+    assert module_refusal(", \"hooks\": {\"step\": \"a b\"}").contains("module.hooks.step")
+    assert module_refusal(", \"hooks\": {\"step\": \"bridge_step\"}").contains("reserved for generated code")
+    assert module_refusal(", \"hooks\": {\"rpc\": \"blood_bridge_dispatch_rpc\"}").contains("reserved for generated code")
+    assert module_refusal(", \"session\": \"PingReply\"").contains("collision")
+    assert module_refusal(", \"session\": \"a.B\"").contains("module.session")
+    assert refusal("\"module\": {\"model\": \"M\"}", .None).contains("msg")
+}
+
+test "handlers take only what their RPC needs" {
+    let s = parse_schema("{$HEAD, \"rpcs\": [
+        {\"name\": \"Set\", \"op\": 1, \"request\": [{\"name\": \"v\", \"type\": \"u8\"}]},
+        {\"name\": \"Reset\", \"op\": 2},
+        {\"name\": \"Find\", \"op\": 3, \"read_only\": true, \"request\": [{\"name\": \"v\", \"type\": \"u8\"}]},
+        {\"name\": \"Peek\", \"op\": 4, \"read_only\": true}
+    ], \"module\": {\"model\": \"M\", \"msg\": \"Msg\", \"draw\": \"draw\", \"update\": \"on\"}}", .None)?
+    let .Some(m) = s.module else { assert false; return }
+    let text = generate_exports(s, m)
+    assert text.contains("handle_set(mut s.model, mut s.host.outbox, move args)")
+    assert text.contains("handle_reset(mut s.model, mut s.host.outbox)")
+    assert text.contains("handle_find(s.model, move args)")
+    assert text.contains("handle_peek(s.model)")
+    assert text.contains("`handle_find(m: M, move args: FindRequest) -> FindReply`")
+}
+
+test "--exports-out needs a module block and takes part in --check" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/s.json", DEMO)?
+        let args: Vec<str> = ["generate", "--schema", "/w/s.json", "--exports-out", "/w/e.blood"]
+        assert run(args) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs a `module` block")
+        assert !std.sys.Fs.exists("/w/e.blood")?
+
+        let module = "\"module\": {\"model\": \"M\", \"msg\": \"Msg\", \"draw\": \"draw\", \"update\": \"on\"}"
+        std.sys.write_text("/w/s.json", "{$HEAD, $module}")?
+        assert run(args) == 0u8
+        let text = std.sys.Fs.read_text("/w/e.blood")?
+        assert text.split("@export(").len() == 24
+        // Without RPCs nothing repaints, so the helper would be dead code.
+        assert !text.contains("bridge_repaint")
+        args.push("--check")
+        assert run(args) == 0u8
+        std.sys.write_text("/w/s.json", "{$HEAD, ${module.replace("\"on\"", "\"on_msg\"")}}")?
+        assert run(args) == 1u8
+    }
+}

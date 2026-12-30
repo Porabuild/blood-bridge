@@ -1,0 +1,123 @@
+/// Drives the generated `blood_bridge_*` exports the way a host does, checking that every hook
+/// runs and that replies and headers follow the C-ABI contract.
+namespace bindgen_fixture
+
+priv const EVENTS: u64 = 11
+priv const FRAME_SLOTS: u64 = 8
+
+priv fn payload(dark: bool, seed: u32) -> Vec<u8> {
+    let w = blood_bridge.BinWriter.new()
+    w.write_bool(dark)
+    w.write_u32(seed)
+    w.bytes.clone()
+}
+
+/// Read `f` from the live session behind `h`.
+priv fn peek(h: u64, f: |FixtureSession| -> u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<FixtureSession>(h) else { return 0xFFFFFFFFu32 }
+    let n = f(s)
+    std.hot.box_put<FixtureSession>(h, move s)
+    n
+}
+
+test "create and configure hooks read their payloads" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    assert h != 0
+    assert peek(h, { s => s.model.seed }) == 7
+    assert peek(h, { s => if s.host.dark && s.host.scale == 2.0 { 1u32 } else { 0u32 } }) == 1
+
+    let w = blood_bridge.BinWriter.new()
+    w.write_u32(41)
+    assert blood_bridge_configure(h, 0, 1.0, blood_bridge.TIER_VECTOR_POD, w.bytes)
+    assert peek(h, { s => s.model.seed }) == 41
+    assert peek(h, { s => if s.host.dark { 1u32 } else { 0u32 } }) == 0
+    assert blood_bridge_destroy(h)
+    assert !blood_bridge_destroy(h)
+    assert !blood_bridge_configure(h, 0, 1.0, blood_bridge.TIER_VECTOR_POD, w.bytes)
+}
+
+test "the step hook sees every step, and the edit hook sees refused edits" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    assert blood_bridge_step(h, 1000000, 0, 0, 0, 0, mut hdr) == 1
+    assert peek(h, { s => s.model.steps }) == 1
+
+    // No field has this id, so the edit is refused and nothing steps.
+    let text = std.bytes.of_str("x")
+    assert blood_bridge_edit(h, 12345, 2000000, 0, 0, 0, 0, text, mut hdr) == 0
+    assert peek(h, { s => s.model.edits }) == 1
+    assert peek(h, { s => s.model.steps }) == 1
+    assert blood_bridge_destroy(h)
+}
+
+test "typed RPCs redraw once, and read-only RPCs only refresh the header" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    let rep = [0u8; 256]
+    assert blood_bridge_step(h, 1000000, 0, 0, 0, 0, mut hdr) == 1
+
+    let w = blood_bridge.BinWriter.new()
+    SetFilterRequest { query: "abc", limit: .Some(5) }.encode(mut w)
+    let n = blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
+    let .Some(reply) = decode_set_filter_reply(rep[0..n.to_u64()]) else { assert false; return }
+    assert reply.total == 5 && reply.matched == 3
+    assert peek(h, { s => s.model.steps }) == 2
+    assert hdr[EVENTS] == 1
+
+    // Draining does not step, so the next read-only call must not report the old queue.
+    let ev = [0u32; 16]
+    let bytes = [0u8; 256]
+    assert blood_bridge_drain_events(h, mut ev, mut bytes) == 1
+    let none: [u8; 0] = []
+    let m = blood_bridge_dispatch_rpc(h, RPC_PING, none, mut rep, mut hdr)
+    let .Some(pong) = decode_ping_reply(rep[0..m.to_u64()]) else { assert false; return }
+    assert pong.limits.port == 7
+    assert hdr[EVENTS] == 0
+    assert peek(h, { s => s.model.steps }) == 2
+
+    // Malformed requests leave the model alone.
+    let junk: [u8; 1] = [1u8]
+    assert blood_bridge_dispatch_rpc(h, RPC_PING, junk, mut rep, mut hdr) == 0
+    assert blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, junk, mut rep, mut hdr) == 0
+    assert peek(h, { s => s.model.steps }) == 2
+    assert blood_bridge_destroy(h)
+}
+
+test "the rpc hook gets only the operations no typed RPC claims" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    let rep = [0u8; 8]
+    assert blood_bridge_step(h, 1000000, 0, 0, 0, 0, mut hdr) == 1
+
+    let w = blood_bridge.BinWriter.new()
+    w.write_u32(blood_bridge.BWT1_MAGIC)
+    w.write_u16(blood_bridge.BWT1_VERSION)
+    w.write_u16(0)
+    w.write_u32(1)
+    w.write_u32(blood_bridge.ROOT_PARENT)
+    w.write_u16(blood_bridge.KIND_STACK)
+    w.write_u16(0)
+    w.write_u32(0)
+    w.write_str("root")
+    let none: [u8; 0] = []
+    w.write_bytes(none)
+    // `.Changed` redraws: the committed node shows up as a slot in the same reply's header.
+    assert blood_bridge_dispatch_rpc(h, blood_bridge.OP_COMMIT_TREE, w.bytes, mut rep, mut hdr) == 4
+    assert rep[0] == 1
+    assert hdr[FRAME_SLOTS] == 1
+
+    // `.ReadOnly` does not step.
+    assert blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut rep, mut hdr) == 4
+    assert rep[0] == 2
+    assert peek(h, { s => s.model.steps }) == 2
+
+    // A short buffer reports the needed length and is left alone.
+    let short = [9u8; 2]
+    assert blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut short, mut hdr) == 4
+    assert short[0] == 9
+    // `.Unhandled`, for an unknown operation and for a malformed tree.
+    assert blood_bridge_dispatch_rpc(h, 0x999, none, mut rep, mut hdr) == 0
+    assert blood_bridge_dispatch_rpc(h, blood_bridge.OP_COMMIT_TREE, none, mut rep, mut hdr) == 0
+    assert peek(h, { s => s.model.steps }) == 2
+    assert blood_bridge_destroy(h)
+}
