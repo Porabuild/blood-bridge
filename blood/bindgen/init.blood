@@ -23,7 +23,7 @@ pub struct ProjectFile {
 priv const REPOSITORY: str = "https://github.com/Porabuild/blood-bridge.git"
 
 priv const WORKSPACE: str = r#"Workspace {
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     members: ["module"]
 }
 "#
@@ -197,7 +197,7 @@ cargo run              # generate bindings, build the module, run the host
 blood test module      # test the Blood side
 ```
 
-You need Rust 1.101 or later and Blood 0.0.25.
+You need Rust 1.101 or later and Blood 0.0.28.
 
 | Path | Contents |
 | --- | --- |

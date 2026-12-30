@@ -231,7 +231,7 @@ fn run(cmd: &mut Command) -> Result<(), Error> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let output = cmd.output().map_err(|e| {
         let hint = if e.kind() == io::ErrorKind::NotFound {
-            "\ninstall Blood 0.0.25, or set BLOOD to the compiler's path"
+            "\ninstall Blood 0.0.28, or set BLOOD to the compiler's path"
         } else {
             ""
         };
@@ -345,7 +345,7 @@ fn generator(cargo: &CargoEnv) -> Result<PathBuf, Error> {
     }
     changed |= write_if_changed(
         &root.join("workspace.blood"),
-        b"Workspace {\n    toolchain: \"0.0.25\"\n    members: [\"bindgen\", \"bindgen_cli\"]\n}\n",
+        b"Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"bindgen\", \"bindgen_cli\"]\n}\n",
     )?;
     let exe = root.join(format!("blood-bindgen{}", env::consts::EXE_SUFFIX));
     if changed || !exe.exists() {
