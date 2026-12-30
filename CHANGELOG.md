@@ -45,6 +45,7 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- On Windows, opening and closing Tier 1 GPU sessions concurrently across threads or multiple loaded Blood modules could crash in Direct3D 12's process-wide adapter singleton teardown.
 - Tier 2 POD `TextRun` font sizes now use `TextRun.size_pt()` (matching Blood `0.0.26`+'s `1/64 pt` `size_milli`) instead of dividing by `16.0` (which inflated font sizes 4×).
 - Pointer-only `on_input_masked` controls no longer hold `Tab` at the end of a view (`tab_plan` checks `ui.engine.member_wants_input` masked to `ui.InputMask.of(.Key)`).
 - RPC replies over 64 KB were lost after the operation had already run.
