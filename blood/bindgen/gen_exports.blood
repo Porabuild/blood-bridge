@@ -1,0 +1,265 @@
+/// Blood emitter for the `blood_bridge_*` C-ABI exports of a Mode A or Mode B module.
+///
+/// Exports have to live in the consumer's own package, so they are generated next to its
+/// protocol instead of being provided by `blood_bridge`.
+namespace blood_bindgen
+
+/// Generated functions that `step` and `edit` hooks call for the standard behaviour.
+pub const STEP_FN: str = "bridge_step"
+pub const EDIT_FN: str = "bridge_edit"
+
+priv const STEP_PARAMS: str = "now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut hdr_out: [u32]"
+priv const EDIT_PARAMS: str = "id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8]"
+
+/// Emit one export that borrows the session behind `handle` for `body`.
+priv fn push_export(mut out: Vec<str>, m: ModuleDef, name: str, params: str, ret: str, body: Vec<str>) {
+    let more = if params.is_empty() { "" } else { ", $params" }
+    let missing = if ret == "bool" { "false" } else { "0u32" }
+    out.push("@export(\"blood_bridge_$name\")")
+    out.push("pub fn blood_bridge_$name(handle: u64$more) -> $ret {")
+    out.push("    let .Some(s) = std.hot.try_box_take<${m.session}>(handle) else { return $missing }")
+    out.push("    defer { std.hot.box_put<${m.session}>(handle, move s) }")
+    for line in body { out.push("    $line") }
+    out.push("}")
+    out.push("")
+}
+
+/// Signature of the author's handler for `rpc`.
+priv fn handler_signature(m: ModuleDef, rpc: RpcDef) -> str {
+    let model = if rpc.read_only { "m: ${m.model}" } else { "mut m: ${m.model}, mut outbox: blood_bridge.EventOutbox" }
+    let args = if rpc.request.is_empty() { "" } else { ", move args: ${rpc.name}Request" }
+    "handle_${to_snake_case(rpc.name)}($model$args) -> ${rpc.name}Reply"
+}
+
+/// List every function the generated code calls, so a missing one is easy to write.
+priv fn push_contract(mut out: Vec<str>, s: BridgeSchema, m: ModuleDef) {
+    out.push("///")
+    out.push("/// This package must define:")
+    out.push("/// - `${m.draw}(m: ${m.model}, mut v: ui.View<${m.msg}>)`")
+    if m.draw_gpu is .Some(f) { out.push("/// - `$f(m: ${m.model}, mut v: ui.View<${m.msg}>)`") }
+    out.push("/// - `${m.update}(mut m: ${m.model}, mut outbox: blood_bridge.EventOutbox, move msg: ${m.msg}, move cmds: ui.Cmds<${m.msg}>) -> ui.Cmds<${m.msg}>`")
+    for r in s.rpcs { out.push("/// - `${handler_signature(m, r)}`") }
+    if m.create is .Some(f) {
+        out.push("/// - `$f(width: f32, height: f32, scale: f32, init_payload: [u8]) -> ${m.session}`")
+    }
+    if m.configure is .Some(f) { out.push("/// - `$f(mut s: ${m.session}, cfg_payload: [u8])`") }
+    if m.step is .Some(f) {
+        out.push("/// - `$f(mut s: ${m.session}, $STEP_PARAMS) -> u32 needs { ui.WindowHost }`, calling `$STEP_FN`")
+    }
+    if m.edit is .Some(f) {
+        out.push("/// - `$f(mut s: ${m.session}, $EDIT_PARAMS) -> bool`, calling `$EDIT_FN`")
+    }
+    if m.rpc is .Some(f) {
+        out.push("/// - `$f(mut s: ${m.session}, op: u32, req: [u8], mut reply: blood_bridge.BinWriter) -> blood_bridge.RpcOutcome`")
+    }
+    if !m.provide.is_empty() {
+        out.push("///")
+        out.push("/// Handlers and hooks may add `needs { .. }` for services of `${std.text.join(m.provide, "`, `")}`.")
+    }
+}
+
+priv fn push_step(mut out: Vec<str>, m: ModuleDef) {
+    let on = "{ mut m, move msg, move cmds =>"
+    let update = "${m.update}(mut m, mut outbox, move msg, move cmds)"
+    out.push("/// Advance the surface one step and write its header. Every step goes through here.")
+    out.push("priv fn $STEP_FN(mut s: ${m.session}, $STEP_PARAMS) -> u32 needs { ui.WindowHost } {")
+    out.push("    let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())")
+    out.push("    let hdr = if s.host.tier == blood_bridge.TIER_GPU_PIXELS {")
+    if m.draw_gpu is .Some(gpu) {
+        out.push("        s.host.step_gpu_split(mut s.model, now_ns, kind, mods, a, b, ${m.draw}, $gpu, $on")
+    } else {
+        out.push("        s.host.step_gpu(mut s.model, now_ns, kind, mods, a, b, ${m.draw}, $on")
+    }
+    out.push("            $update")
+    out.push("        })")
+    out.push("    } else {")
+    out.push("        s.host.step_pod(mut s.model, now_ns, kind, mods, a, b, ${m.draw}, $on")
+    out.push("            $update")
+    out.push("        })")
+    out.push("    }")
+    out.push("    s.host.outbox = move outbox")
+    out.push("    hdr.events = s.host.outbox.items.len().to_u32()")
+    out.push("    hdr.event_bytes = s.host.outbox.payload.len().to_u32()")
+    out.push("    s.host.last_header = move hdr")
+    out.push("    blood_bridge.write_header(s.host.last_header, mut hdr_out)")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_edit(mut out: Vec<str>, m: ModuleDef) {
+    out.push("/// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.")
+    out.push("priv fn $EDIT_FN(mut s: ${m.session}, $EDIT_PARAMS) -> bool {")
+    out.push("    let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())")
+    out.push("    let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, ${m.draw}, { mut m, move msg, move cmds =>")
+    out.push("        ${m.update}(mut m, mut outbox, move msg, move cmds)")
+    out.push("    })")
+    out.push("    s.host.outbox = move outbox")
+    out.push("    ok")
+    out.push("}")
+    out.push("")
+}
+
+/// Call an author's function, with the module's services when it asks for any.
+priv fn author_call(m: ModuleDef, call: str) -> str {
+    if m.provide.is_empty() { return call.clone() }
+    "provide { ${std.text.join(m.provide, ", ")} } { $call }"
+}
+
+/// Step the surface. Only a `step` hook can use the module's services.
+priv fn step_call(m: ModuleDef, args: str) -> str {
+    let layers = "ui.WindowHost"
+    if m.step.is_some() {
+        for p in m.provide { layers.push(", $p") }
+    }
+    "provide { $layers } { ${m.step ?? STEP_FN}(mut s, $args, mut hdr_out) }"
+}
+
+/// Statements that redraw after an RPC changed the model.
+priv fn push_repaint(mut body: Vec<str>, m: ModuleDef, pad: str) {
+    body.push("${pad}s.host.invalidate()")
+    body.push("${pad}let next_ns = s.host.last_now_ns + 1000000u64")
+    body.push("${pad}let _ = ${step_call(m, "next_ns, 0u32, 0u32, 0, 0")}")
+}
+
+priv fn push_create(mut out: Vec<str>, m: ModuleDef) {
+    let init = if m.create.is_some() { "init_payload" } else { "_init_payload" }
+    out.push("@export(\"blood_bridge_create\")")
+    out.push("pub fn blood_bridge_create(width: f32, height: f32, scale: f32, flags: u32, $init: [u8]) -> u64 {")
+    if m.create is .Some(f) {
+        out.push("    let s = ${author_call(m, "$f(width, height, scale, init_payload)")}")
+    } else {
+        out.push("    let s = ${m.session} {")
+        out.push("        host: blood_bridge.BridgeHost.open<${m.msg}>(width, height, scale, false)")
+        out.push("        model: ${m.model} {}")
+        out.push("    }")
+    }
+    out.push("    s.host.configure(s.host.dark, scale, flags)")
+    out.push("    std.hot.box_new<${m.session}>(move s)")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_destroy(mut out: Vec<str>, m: ModuleDef) {
+    out.push("@export(\"blood_bridge_destroy\")")
+    out.push("pub fn blood_bridge_destroy(handle: u64) -> bool {")
+    out.push("    let .Some(s) = std.hot.try_box_take<${m.session}>(handle) else { return false }")
+    out.push("    provide { ui.WindowHost } { s.host.close() }")
+    out.push("    std.hot.box_put<${m.session}>(handle, move s)")
+    out.push("    std.hot.try_box_drop<${m.session}>(handle)")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_configure(mut out: Vec<str>, m: ModuleDef) {
+    let cfg = if m.configure.is_some() { "cfg_payload" } else { "_cfg_payload" }
+    let body: Vec<str> = ["s.host.configure(dark != 0u32, scale, tier)"]
+    if m.configure is .Some(f) { body.push(author_call(m, "$f(mut s, cfg_payload)")) }
+    body.push("if s.host.tier != blood_bridge.TIER_GPU_PIXELS && s.host.gpu_win.is_some() {")
+    body.push("    provide { ui.WindowHost } { s.host.close_gpu() }")
+    body.push("}")
+    body.push("true")
+    push_export(mut out, m, "configure", "dark: u32, scale: f32, tier: u32, $cfg: [u8]", "bool", body)
+}
+
+priv fn push_dispatch(mut out: Vec<str>, s: BridgeSchema, m: ModuleDef) {
+    let body: Vec<str> = []
+    for r in s.rpcs {
+        let snake = to_snake_case(r.name)
+        let args = if r.request.is_empty() { "" } else { "args" }
+        let pattern = or_else(args, "_")
+        let state = if r.read_only { "s.model" } else { "mut s.model, mut s.host.outbox" }
+        let tail = if args.is_empty() { "" } else { ", move args" }
+        body.push("if op == RPC_${to_screaming_snake(r.name)} {")
+        body.push("    let .Some($pattern) = decode_${snake}_request(req) else { return 0u32 }")
+        body.push("    let reply = ${author_call(m, "handle_$snake($state$tail)")}")
+        if r.read_only {
+            body.push("    let _ = s.host.write_current_header(mut hdr_out)")
+        } else {
+            push_repaint(mut body, m, "    ")
+        }
+        body.push("    return write_${snake}_reply(reply, mut reply_out)")
+        body.push("}")
+    }
+    if m.rpc is .Some(f) {
+        body.push("let w = blood_bridge.BinWriter.new()")
+        body.push("let outcome = ${author_call(m, "$f(mut s, op, req, mut w)")}")
+        body.push("match outcome {")
+        body.push("    .Unhandled => { return 0u32 }")
+        body.push("    .ReadOnly => { let _ = s.host.write_current_header(mut hdr_out) }")
+        body.push("    .Changed => {")
+        push_repaint(mut body, m, "        ")
+        body.push("    }")
+        body.push("}")
+        body.push("blood_bridge.write_reply(w.bytes.view_of(), mut reply_out)")
+    } else {
+        body.push("0u32")
+    }
+    push_export(mut out, m, "dispatch_rpc", "op: u32, req: [u8], mut reply_out: [u8], mut hdr_out: [u32]", "u32", body)
+}
+
+/// Emit an export that forwards to the `BridgeHost` method of the same name.
+priv fn push_read(mut out: Vec<str>, m: ModuleDef, name: str, params: str, args: str) {
+    push_export(mut out, m, name, params, "u32", ["s.host.$name($args)"])
+}
+
+/// Generate the 23 `blood_bridge_*` exports described by `m`, the schema's `module` block.
+pub fn generate_exports(s: BridgeSchema, m: ModuleDef) -> str {
+    let out: Vec<str> = [
+        "// @generated by blood-bindgen. Do not edit manually."
+        "/// Generated `blood_bridge_*` C-ABI exports for `${s.package}`."
+    ]
+    push_contract(mut out, s, m)
+    out.push("namespace ${s.blood_namespace}")
+    out.push("")
+    out.push("/// Host surface and model behind one bridge handle.")
+    out.push("priv struct ${m.session} {")
+    out.push("    host: blood_bridge.BridgeHost<${m.msg}>")
+    out.push("    model: ${m.model}")
+    out.push("}")
+    out.push("")
+    push_step(mut out, m)
+    push_edit(mut out, m)
+
+    out.push("@export(\"blood_bridge_abi_version\")")
+    out.push("pub fn blood_bridge_abi_version() -> u32 {")
+    out.push("    blood_bridge.BRIDGE_ABI_VERSION")
+    out.push("}")
+    out.push("")
+    push_create(mut out, m)
+    push_destroy(mut out, m)
+    push_configure(mut out, m)
+    push_export(mut out, m, "resize", "width: f32, height: f32", "bool", ["s.host.resize(width, height)", "true"])
+    push_export(mut out, m, "step", STEP_PARAMS, "u32", [
+        step_call(m, "now_ns, kind, mods, a, b")
+    ])
+    let edit = "${m.edit ?? EDIT_FN}(mut s, id, now_ns, basis, cmd, anchor, caret, data)"
+    push_export(mut out, m, "edit", "$EDIT_PARAMS, mut hdr_out: [u32]", "u32", [
+        "let ok = ${if m.edit.is_some() { author_call(m, edit) } else { edit.clone() }}"
+        "if !ok { return 0u32 }"
+        step_call(m, "now_ns, 0u32, 0u32, 0, 0")
+    ])
+    push_export(mut out, m, "set_preedit", "utf8: [u8], cursor_start: u32, cursor_end: u32", "bool", [
+        "s.host.set_preedit(utf8, cursor_start, cursor_end)"
+    ])
+    push_export(mut out, m, "clear_preedit", "", "bool", ["s.host.clear_preedit()"])
+    push_export(mut out, m, "set_clipboard", "utf8: [u8]", "bool", [
+        "s.host.set_clipboard(std.text.from_utf8_lossy(utf8))"
+        "true"
+    ])
+    push_export(mut out, m, "take_clipboard", "mut out: [u8]", "u32", ["s.host.copy_clipboard(mut out)"])
+    push_dispatch(mut out, s, m)
+    for name in ["read_quads", "read_tris", "read_strokes"] {
+        push_read(mut out, m, name, "mut out_f32: [f32], mut out_u32: [u32]", "mut out_f32, mut out_u32")
+    }
+    push_read(mut out, m, "read_clips", "mut out_f32: [f32]", "mut out_f32")
+    push_read(mut out, m, "read_runs", "mut out_f32: [f32], mut out_u32: [u32]", "mut out_f32, mut out_u32")
+    for name in ["read_text", "read_names"] { push_read(mut out, m, name, "mut out: [u8]", "mut out") }
+    for name in ["read_a11y", "read_slots"] {
+        push_read(mut out, m, name, "mut out_f32: [f32], mut out_u32: [u32]", "mut out_f32, mut out_u32")
+    }
+    push_export(mut out, m, "drain_events", "mut out_u32: [u32], mut out_payload: [u8]", "u32", [
+        "s.host.outbox.drain(mut out_u32, mut out_payload)"
+    ])
+    push_read(mut out, m, "copy_pixels", "format: u32, mut out: [u8]", "format, mut out")
+    finish_file(out)
+}

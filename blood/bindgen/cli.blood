@@ -1,0 +1,169 @@
+/// `blood-bindgen` command line: generate bindings, or verify them with `--check`.
+namespace blood_bindgen
+
+/// Options for `blood-bindgen generate`.
+@derive(cli.Command)
+pub struct GenerateArgs {
+    @cli.Command(help: "JSON bridge schema")
+    pub schema: str,
+    @cli.Command(help: "Write the generated Blood codec here")
+    pub blood_out: Option<str>,
+    @cli.Command(help: "Write the generated Rust bindings here")
+    pub rust_out: Option<str>,
+    @cli.Command(help: "Write the generated `blood_bridge_*` exports here (needs a `module` block in the schema)")
+    pub exports_out: Option<str>,
+    @cli.Command(help: "Write a filtered Blood map snapshot here (needs --blood or --map)")
+    pub map_out: Option<str>,
+    @cli.Command(help: "`blood` executable to read widget docs and signatures from")
+    pub blood: Option<str>,
+    @cli.Command(help: "Working directory for --blood (default: the schema's folder)")
+    pub blood_dir: Option<str>,
+    @cli.Command(help: "Blood store passed to --blood as --db")
+    pub blood_db: Option<str>,
+    @cli.Command(help: "Limit --blood to this path (repeatable)")
+    pub map_path: Vec<str>,
+    @cli.Command(help: "Saved `blood --json map --sig --docs` output, instead of --blood")
+    pub map: Option<str>,
+    @cli.Command(help: "Change nothing; exit 1 if an output is missing or out of date")
+    pub check: bool,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Generate or verify Blood and Rust bindings")
+    Generate { args: GenerateArgs },
+    @cli.Command(help: "Create a project with a Blood module and a Rust host")
+    Init { args: InitArgs },
+}
+
+priv fn io_error(what: str, e: std.sys.IoError) -> BindgenError {
+    BindgenError { message: "$what: ${e.path}: ${e.kind}" }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { BindgenError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: _, kind } => fail BindgenError { message: "cannot read $path: $kind" }
+        std.Malformed { .. } => fail BindgenError { message: "cannot read $path: not valid UTF-8" }
+    }
+}
+
+/// Read symbols by running `blood --json map --sig --docs`.
+priv fn run_blood_map(a: GenerateArgs, exe: str) -> BloodMap needs { std.sys.Process } fails { BindgenError } {
+    let cmd = std.sys.command(exe)
+    if a.blood_db is .Some(db) {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, db)
+    }
+    for x in ["--json", "map", "--sig", "--docs"] { std.sys.arg(mut cmd, x) }
+    for p in a.map_path { std.sys.arg(mut cmd, p) }
+    std.sys.in_dir(mut cmd, a.blood_dir ?? (std.path.parent(a.schema) ?? "."))
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { path: _, kind } => fail BindgenError { message: "cannot run $exe: $kind" }
+        std.sys.Nonzero { output } => {
+            let detail = or_else(output.stderr.trim(), output.stdout.trim())
+            fail BindgenError { message: "blood --json map failed: $detail" }
+        }
+    }
+    parse_map(out.stdout)?
+}
+
+/// 1-based number of the first line where `a` and `b` differ.
+priv fn first_difference(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return i + 1 }
+    }
+    n + 1
+}
+
+/// Write `content` to `path`, or with `check` report whether it is already there.
+priv fn emit(path: str, content: str, check: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { BindgenError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_error("cannot access output", e) }
+    // Checkouts with `core.autocrlf` hold CRLF; that is not drift.
+    let current = if exists { read_file(path)?.replace("\r\n", "\n") } else { "" }
+    if exists && current == content { return true }
+    if check {
+        if !exists {
+            std.sys.Stdio.eprintln("DRIFT: missing generated file $path")
+            return false
+        }
+        let old = current.lines()
+        let new = content.lines()
+        let line = first_difference(old, new)
+        std.sys.Stdio.eprintln("DRIFT: $path is out of date, first at line $line:")
+        std.sys.Stdio.eprintln("  - ${old.get_cloned(line - 1) ?? "<end of file>"}")
+        std.sys.Stdio.eprintln("  + ${new.get_cloned(line - 1) ?? "<end of file>"}")
+        return false
+    }
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, content)?
+    } catch { e => fail io_error("cannot write output", e) }
+    true
+}
+
+/// Run `generate`. Returns whether every output is (now) up to date.
+pub fn generate(a: GenerateArgs) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BindgenError } {
+    if a.blood.is_some() && a.map.is_some() {
+        fail BindgenError { message: "--blood and --map are mutually exclusive" }
+    }
+    if a.blood_out.is_none() && a.rust_out.is_none() && a.exports_out.is_none() && a.map_out.is_none() {
+        fail BindgenError { message: "specify at least one of --blood-out, --rust-out, --exports-out, or --map-out" }
+    }
+    let map: Option<BloodMap> = .None
+    if a.blood is .Some(exe) { map = .Some(run_blood_map(a, exe)?) }
+    if a.map is .Some(path) { map = .Some(parse_map(read_file(path)?)?) }
+
+    let schema = try { parse_schema(read_file(a.schema)?, map)? } catch {
+        BindgenError { message } => fail BindgenError { message: "${a.schema}: $message" }
+    }
+    if a.exports_out.is_some() && schema.module.is_none() {
+        fail BindgenError { message: "${a.schema}: --exports-out needs a `module` block in the schema" }
+    }
+    let ok = true
+    if a.map_out is .Some(path) {
+        let .Some(m) = map else {
+            fail BindgenError { message: "--map-out requires --blood or --map" }
+        }
+        ok = emit(path, filtered_map(schema, m)?, a.check)? && ok
+    }
+    if a.blood_out is .Some(path) { ok = emit(path, generate_blood(schema), a.check)? && ok }
+    if a.rust_out is .Some(path) { ok = emit(path, generate_rust(schema), a.check)? && ok }
+    if a.exports_out is .Some(path) && schema.module is .Some(m) {
+        ok = emit(path, generate_exports(schema, m), a.check)? && ok
+    }
+    if ok {
+        let mode = if a.check { "verified" } else { "generated" }
+        let counts = "${schema.enums.len()} enums, ${schema.records.len()} records, ${schema.rpcs.len()} rpcs, ${schema.events.len()} events, ${schema.widgets.len()} widgets"
+        std.sys.Stdio.eprintln("OK: $mode ${schema.package} ($counts)")
+    }
+    ok
+}
+
+/// Parse `args` and run the command, for a `main` that provides `std.sys.Host`:
+///
+///     pub fn main() -> u8 { provide { std.sys.Host } { blood_bindgen.run(std.os.args()) } }
+///
+/// Exit status: 0 up to date, 1 drift, 2 bad input or usage.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let cmd = cli.parse_versioned<Command>("blood-bindgen", VERSION, args)?
+        match cmd {
+            .Generate { args: options } => if generate(options)? { 0 } else { 1 }
+            .Init { args: options } => {
+                init(options)?
+                0
+            }
+        }
+    } catch {
+        BindgenError { message } => {
+            std.sys.Stdio.eprintln("ERROR: $message")
+            2
+        }
+        u => cli.report(u)
+    }
+}
+
+/// Release this generator belongs to; `scripts/check_versions.py` keeps it in step.
+pub const VERSION: str = "0.2.0"

@@ -1,0 +1,128 @@
+/// The author's side of `exports_gen.blood`: a module that uses every hook of the schema's
+/// `module` block. `examples/counter` shows the shape without hooks.
+namespace bindgen_fixture
+
+priv const OP_COUNT_STEPS: u32 = 0x100u32
+
+@derive(Copy)
+priv enum FixtureMsg {
+    Tap
+}
+
+priv struct FixtureModel {
+    // No default: only the `create` hook can build this model.
+    seed: u32
+    query: str = ""
+    nodes: u32 = 0
+    steps: u32 = 0
+    edits: u32 = 0
+    taps: u32 = 0
+    /// One bit per function that reached the clock its exports provide.
+    clocks: u32 = 0
+}
+
+/// Record that the caller holds `std.sys.Clock`, which only `module.provide` can give it.
+priv fn FixtureModel.used_clock(mut m: FixtureModel, bit: u32) needs { std.sys.Clock } {
+    if std.sys.Clock.now() > 0 { m.clocks = m.clocks | bit }
+}
+
+priv fn draw_fixture(m: FixtureModel, mut v: ui.View<FixtureMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        v.button("tap", "${m.query} ${m.seed}", FixtureMsg.Tap)
+        for i in 0u32..m.nodes { v.surface("slot$i", i + 1, .Fixed(10.0), .Fixed(10.0)) }
+    }
+}
+
+priv fn draw_fixture_gpu(m: FixtureModel, mut v: ui.View<FixtureMsg>) {
+    v.stack("canvas", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_fixture(m, mut v) }
+}
+
+priv fn on_fixture(
+    mut m: FixtureModel,
+    mut outbox: blood_bridge.EventOutbox,
+    move msg: FixtureMsg,
+    move cmds: ui.Cmds<FixtureMsg>,
+) -> ui.Cmds<FixtureMsg> {
+    match msg {
+        .Tap => {
+            m.taps += 1
+            emit_row_activated(mut outbox, m.taps, RowActivatedEvent {})
+        }
+    }
+    move cmds
+}
+
+priv fn create_fixture(width: f32, height: f32, scale: f32, init_payload: [u8]) -> FixtureSession needs { std.sys.Clock } {
+    let r = blood_bridge.BinReader.new()
+    let dark = r.read_bool(init_payload) ?? false
+    let host = blood_bridge.BridgeHost.open<FixtureMsg>(width, height, scale, true)
+    host.configure(dark, scale, blood_bridge.TIER_VECTOR_POD)
+    let model = FixtureModel { seed: r.read_u32(init_payload) ?? 0u32 }
+    model.used_clock(2)
+    FixtureSession { host: move host, model: move model }
+}
+
+priv fn configure_fixture(mut s: FixtureSession, cfg_payload: [u8]) needs { std.sys.Clock } {
+    s.model.used_clock(4)
+    let r = blood_bridge.BinReader.new()
+    if r.read_u32(cfg_payload) is .Some(seed) {
+        s.model.seed = seed
+        s.host.invalidate()
+    }
+}
+
+priv fn step_fixture(
+    mut s: FixtureSession, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut hdr_out: [u32],
+) -> u32 needs { ui.WindowHost, std.sys.Clock } {
+    s.model.steps += 1
+    s.model.used_clock(8)
+    bridge_step(mut s, now_ns, kind, mods, a, b, mut hdr_out)
+}
+
+priv fn edit_fixture(
+    mut s: FixtureSession,
+    id: u64,
+    now_ns: u64,
+    basis: u64,
+    cmd: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+) -> bool needs { std.sys.Clock } {
+    s.model.edits += 1
+    s.model.used_clock(1)
+    bridge_edit(mut s, id, now_ns, basis, cmd, anchor, caret, data)
+}
+
+priv fn rpc_fixture(
+    mut s: FixtureSession,
+    op: u32,
+    req: [u8],
+    mut reply: blood_bridge.BinWriter,
+) -> blood_bridge.RpcOutcome needs { std.sys.Clock } {
+    s.model.used_clock(16)
+    if op == OP_COUNT_STEPS {
+        reply.write_u32(s.model.steps)
+        return .ReadOnly
+    }
+    if op != blood_bridge.OP_COMMIT_TREE { return .Unhandled }
+    let .Some(tree) = blood_bridge.decode_tree_envelope(req) else { return .Unhandled }
+    s.model.nodes = tree.nodes.len().to_u32()
+    reply.write_u32(s.model.nodes)
+    .Changed
+}
+
+priv fn handle_set_filter(
+    mut m: FixtureModel,
+    mut outbox: blood_bridge.EventOutbox,
+    move args: SetFilterRequest,
+) -> SetFilterReply needs { std.sys.Clock } {
+    m.used_clock(32)
+    m.query = args.query
+    emit_row_activated(mut outbox, 9u32, RowActivatedEvent {})
+    SetFilterReply { total: args.limit ?? 0u32, matched: m.query.len().to_u32() }
+}
+
+priv fn handle_ping(m: FixtureModel) -> PingReply {
+    PingReply { limits: Limits { port: m.seed.to_u16() } }
+}

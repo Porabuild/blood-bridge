@@ -1,0 +1,298 @@
+/// `blood-bindgen init`: write a small, complete project with a Blood module and a Rust host.
+namespace blood_bindgen
+
+/// Options for `blood-bindgen init`.
+@derive(cli.Command)
+pub struct InitArgs {
+    @cli.Command(positional: true, help: "Folder to create the project in")
+    pub path: str,
+    @cli.Command(help: "Project name (default: the folder's name)")
+    pub name: Option<str>,
+    @cli.Command(help: "Repository to take blood-bridge from (default: the official one)")
+    pub git_url: Option<str>,
+    @cli.Command(help: "Commit of blood-bridge to use (default: this generator's release tag)")
+    pub git_rev: Option<str>,
+}
+
+/// One file of a new project.
+pub struct ProjectFile {
+    pub path: str
+    pub text: str
+}
+
+priv const REPOSITORY: str = "https://github.com/Porabuild/blood-bridge.git"
+
+priv const WORKSPACE: str = r#"Workspace {
+    toolchain: "0.0.25"
+    members: ["module"]
+}
+"#
+
+priv const MODULE_PACKAGE: str = r#"Package {
+    name: "@NAME@"
+    ffi: Ffi {
+        symbols: ["blood_bridge_*"]
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood }
+        Dep {
+            name: "blood_bridge"
+            source: .Git { url: "@URL@", @BLOOD_REF@, path: "blood/bridge" }
+            allow_ffi: true
+        }
+    ]
+}
+"#
+
+priv const SCHEMA: str = r#"{
+  "schema_version": 1,
+  "package": "@NAME@",
+  "blood_namespace": "@NAME@",
+  "module": {
+    "model": "Model",
+    "msg": "Msg",
+    "draw": "draw",
+    "update": "update"
+  },
+  "rpcs": [
+    {
+      "name": "Add",
+      "op": 1,
+      "doc": "Add to the counter and return the new value.",
+      "request": [{ "name": "amount", "type": "i32", "default": 1 }],
+      "reply": [{ "name": "count", "type": "i32" }]
+    }
+  ],
+  "events": [
+    {
+      "name": "CountChanged",
+      "tag": 1,
+      "doc": "The counter has a new value.",
+      "fields": [{ "name": "count", "type": "i32" }]
+    }
+  ]
+}
+"#
+
+priv const MODULE: str = r#"/// The Blood side: state, view, and RPC handlers. `exports_gen.blood` calls these functions.
+namespace @NAME@
+
+@derive(Copy)
+priv enum Msg {
+    Increment
+}
+
+priv struct Model {
+    count: i32 = 0
+    label: str = "Count"
+}
+
+priv fn draw(m: Model, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+        v.button("increment", "${m.label}: ${m.count}", Msg.Increment)
+    }
+}
+
+priv fn update(
+    mut m: Model,
+    mut outbox: blood_bridge.EventOutbox,
+    move msg: Msg,
+    move cmds: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> {
+    match msg {
+        .Increment => {
+            m.count += 1
+            emit_count_changed(mut outbox, 0u32, CountChangedEvent { count: m.count })
+        }
+    }
+    move cmds
+}
+
+priv fn handle_add(mut m: Model, mut outbox: blood_bridge.EventOutbox, move args: AddRequest) -> AddReply {
+    m.count += args.amount
+    emit_count_changed(mut outbox, 0u32, CountChangedEvent { count: m.count })
+    AddReply { count: m.count }
+}
+
+test "Add changes the counter and emits one event" {
+    let m = Model {}
+    let outbox = blood_bridge.EventOutbox.new()
+    assert handle_add(mut m, mut outbox, AddRequest { amount: 5 }).count == 5
+    assert outbox.items.len() == 1
+}
+"#
+
+priv const CARGO: str = r#"[package]
+name = "@NAME@"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blood-bridge = { git = "@URL@", @RUST_REF@ }
+
+[build-dependencies]
+blood-bridge-build = { git = "@URL@", @RUST_REF@ }
+"#
+
+priv const BUILD_RS: str = r#"//! Regenerates the bindings from `module/schema.json` and builds the Blood module.
+
+use blood_bridge_build::{Bindgen, Module};
+
+fn main() {
+    Module::new("@NAME@")
+        .bindgen(
+            Bindgen::new("module/schema.json")
+                .blood_out("module/protocol_gen.blood")
+                .exports_out("module/exports_gen.blood")
+                .rust_out("src/protocol_gen.rs"),
+        )
+        .build();
+}
+"#
+
+priv const MAIN_RS: str = r#"//! The Rust side: load the Blood module, call it, and read its events and frame.
+
+#[allow(dead_code, reason = "generated for both sides of the bridge")]
+mod protocol_gen;
+
+use std::error::Error;
+use std::sync::Arc;
+
+use blood_bridge::{BridgeSession, DynamicTransport, RenderTier};
+use protocol_gen::{AddRequest, ModuleEvent, RpcClient};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // Built by build.rs. To ship the program, copy the library next to it and load that.
+    let module = Arc::new(DynamicTransport::load(env!("@ENV@"))?);
+    let mut session = BridgeSession::open(module, 360.0, 200.0, 1.0, RenderTier::VectorPod, &[])?;
+
+    let reply = RpcClient::new(&mut session).add(&AddRequest { amount: 5 })?;
+    println!("count is {}", reply.count);
+
+    for event in session.drain_events() {
+        if let Some(ModuleEvent::CountChanged { payload, .. }) = ModuleEvent::decode(&event) {
+            println!("event: count changed to {}", payload.count);
+        }
+    }
+
+    let frame = session.frame();
+    println!(
+        "frame: {} quads, {} text runs",
+        frame.quads.len(),
+        frame.runs.len()
+    );
+    Ok(())
+}
+"#
+
+priv const GITIGNORE: str = "/target\n.blood/\n"
+
+priv const README: str = r#"# @NAME@
+
+A Blood module with a Rust host, connected by [blood-bridge](https://github.com/Porabuild/blood-bridge).
+
+```sh
+cargo run              # generate bindings, build the module, run the host
+blood test module      # test the Blood side
+```
+
+You need Rust 1.101 or later and Blood 0.0.25.
+
+| Path | Contents |
+| --- | --- |
+| `module/schema.json` | RPCs, events, and the names the generated exports call |
+| `module/module.blood` | State, view, and RPC handlers |
+| `src/main.rs` | The host |
+| `*_gen.*` | Generated from the schema by `build.rs`; commit them, do not edit them |
+
+To add an RPC, add it to `module/schema.json`, write `handle_<name>` in `module/module.blood`, and run `cargo run`.
+
+The host only prints what it receives. To show the module in a window, use `blood-bridge-rune` or `blood-bridge-gpui` from the same repository.
+"#
+
+/// Names that Cargo or Blood would refuse, or that would shadow something the project uses.
+priv fn is_taken_name(name: str) -> bool {
+    match name {
+        "alloc" | "blood" | "blood_bridge" | "blood_bridge_build" | "build" | "cli" => true
+        "core" | "deps" | "examples" | "incremental" | "proc_macro" | "std" | "ui" => true
+        _ => false
+    }
+}
+
+priv fn check_project_name(name: str) fails { BindgenError } {
+    try { check_ident("project name", name)? } catch {
+        BindgenError { message } => fail BindgenError { message: "$message; choose one with --name" }
+    }
+    if name != std.text.ascii_lower_str(name) || name.starts_with("_") || is_taken_name(name) {
+        fail BindgenError { message: "'$name' cannot be a project name: use lowercase letters, digits, and `_`, and no reserved name; choose one with --name" }
+    }
+}
+
+/// Text that goes inside a quoted string in both a Blood and a TOML manifest.
+priv fn check_manifest_text(flag: str, text: str) fails { BindgenError } {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32u8 || b == 34u8 || b == 36u8 || b == 92u8 || b == 127u8 {
+            fail BindgenError { message: "$flag cannot contain spaces, quotes, `$$`, or backslashes: '$text'" }
+        }
+    }
+    if text.is_empty() { fail BindgenError { message: "$flag cannot be empty" } }
+}
+
+/// Every file of a new project called `name`.
+pub fn project_files(name: str, git_url: Option<str>, git_rev: Option<str>) -> Vec<ProjectFile> fails { BindgenError } {
+    check_project_name(name)?
+    let url = git_url ?? REPOSITORY
+    check_manifest_text("--git-url", url)?
+    let blood_ref = "tag: \"v$VERSION\""
+    let rust_ref = "tag = \"v$VERSION\""
+    if git_rev is .Some(rev) {
+        check_manifest_text("--git-rev", rev)?
+        blood_ref = "rev: \"$rev\""
+        rust_ref = "rev = \"$rev\""
+    }
+    let env_name = "BLOOD_MODULE_${std.text.ascii_upper_str(name)}"
+    let out: Vec<ProjectFile> = []
+    for (path, template) in [
+        ("workspace.blood", WORKSPACE)
+        ("module/package.blood", MODULE_PACKAGE)
+        ("module/schema.json", SCHEMA)
+        ("module/module.blood", MODULE)
+        ("Cargo.toml", CARGO)
+        ("build.rs", BUILD_RS)
+        ("src/main.rs", MAIN_RS)
+        (".gitignore", GITIGNORE)
+        ("README.md", README)
+    ] {
+        let text = template.replace("@NAME@", name).replace("@URL@", url).replace("@ENV@", env_name)
+        text = text.replace("@BLOOD_REF@", blood_ref).replace("@RUST_REF@", rust_ref)
+        out.push(ProjectFile { path: path.clone(), text: move text })
+    }
+    let schema = parse_schema(SCHEMA.replace("@NAME@", name), .None)?
+    let .Some(module) = schema.module else {
+        fail BindgenError { message: "the project template has no module block" }
+    }
+    out.push(ProjectFile { path: "module/protocol_gen.blood", text: generate_blood(schema) })
+    out.push(ProjectFile { path: "module/exports_gen.blood", text: generate_exports(schema, module) })
+    out.push(ProjectFile { path: "src/protocol_gen.rs", text: generate_rust(schema) })
+    out
+}
+
+/// Run `init`. Refuses to touch a folder that already has any of the project's files.
+pub fn init(a: InitArgs) needs { std.sys.Fs, std.sys.Stdio } fails { BindgenError } {
+    let folder = a.path.replace("\\", "/")
+    while folder.len() > 1 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+    let name = a.name ?? (std.path.file_name(folder) ?? "")
+    let files = project_files(name, a.git_url, a.git_rev)?
+    for f in files {
+        let path = "$folder/${f.path}"
+        let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_error("cannot access the project folder", e) }
+        if exists { fail BindgenError { message: "$path already exists; nothing was written" } }
+    }
+    for f in files { let _ = emit("$folder/${f.path}", f.text, false)? }
+    std.sys.Stdio.eprintln("OK: created $name in $folder (${files.len()} files). Next:")
+    std.sys.Stdio.eprintln("  cd $folder")
+    std.sys.Stdio.eprintln("  cargo run")
+}

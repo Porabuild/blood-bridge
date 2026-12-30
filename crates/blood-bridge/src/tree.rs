@@ -1,5 +1,5 @@
 //! Generic `BWT1` binary widget-tree arena encoder and decoder shared byte-for-byte
-//! with `bindings/blood/packages/bridge/tree.blood` and `tools/blood-bindgen`.
+//! with `blood/bridge/tree.blood` and `blood/bindgen`.
 
 use crate::codec::{BinReader, BinWriter};
 use crate::dylib::BridgeError;

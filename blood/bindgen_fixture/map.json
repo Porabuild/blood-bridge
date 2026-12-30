@@ -1,0 +1,28 @@
+{
+  "sigs": [
+    {
+      "name": "acme.button",
+      "kind": "fn",
+      "visibility": "pub",
+      "file": "packages/acme/button.blood",
+      "doc": "Canonical action button from Blood compiler map.",
+      "sig": "pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str)"
+    },
+    {
+      "name": "acme.data_grid",
+      "kind": "fn",
+      "visibility": "pub",
+      "file": "packages/acme/grid.blood",
+      "doc": "Virtualizable multi-column grid.",
+      "sig": "pub fn data_grid<Msg>(mut v: ui.View<Msg>, key: str)"
+    },
+    {
+      "name": "acme.calendar_year_picker",
+      "kind": "fn",
+      "visibility": "pub",
+      "file": "packages/acme/dates.blood",
+      "doc": "Zero-arg non-interactive long-name widget.",
+      "sig": "pub fn calendar_year_picker<Msg>(mut v: ui.View<Msg>, key: str)"
+    }
+  ]
+}

@@ -1,0 +1,285 @@
+/// Blood emitter: codecs, constants, and event helpers targeting `blood_bridge`.
+namespace blood_bindgen
+
+priv fn blood_type(ty: Type) -> str {
+    match ty {
+        .Scalar { scalar } => if scalar == .Bytes { "Vec<u8>" } else { scalar_name(scalar) }
+        .Enum { name } => name.clone()
+        .Record { name } => name.clone()
+        .Option { inner } => "Option<${blood_type(inner.view())}>"
+        .List { inner } => "Vec<${blood_type(inner.view())}>"
+    }
+}
+
+priv fn int_digits(d: Default) -> str {
+    if d is .Int { digits } { digits.clone() } else { "0" }
+}
+
+priv fn float_digits(d: Default) -> str {
+    if d is .Float { value } { float_literal(value) } else { "0.0" }
+}
+
+/// The declared default variant, or the first one.
+priv fn default_variant(s: BridgeSchema, name: str, d: Default) -> str {
+    if d is .Variant { name: chosen } { return chosen.clone() }
+    if s.enum_named(name) is .Some(e) { e.variants[0].name.clone() } else { "" }
+}
+
+priv fn blood_default(s: BridgeSchema, f: FieldDef) -> str {
+    match f.ty {
+        .Scalar { scalar } => match scalar {
+            .Bool => if f.default is .Bool { value: true } { "true" } else { "false" }
+            .I32 => int_digits(f.default)
+            .U8 | .U16 | .U32 | .U64 | .I64 => "${int_digits(f.default)}${scalar_name(scalar)}"
+            .F32 | .F64 => float_digits(f.default)
+            .Str => if f.default is .Str { value } { quote(value) } else { "\"\"" }
+            .Bytes => "[]"
+        }
+        .Enum { name } => ".${default_variant(s, name, f.default)}"
+        .Record { name } => "$name {}"
+        .Option { .. } => ".None"
+        .List { .. } => "[]"
+    }
+}
+
+priv fn push_blood_write(mut out: Vec<str>, ty: Type, expr: str, pad: str, depth: u64) {
+    match ty {
+        .Scalar { scalar } => {
+            let arg = if scalar == .Bytes { "$expr.view_of()" } else { expr.clone() }
+            out.push("${pad}w.write_${scalar_name(scalar)}($arg)")
+        }
+        .Enum { .. } => { out.push("${pad}w.write_u8($expr.to_u8())") }
+        .Record { .. } => { out.push("${pad}$expr.encode(mut w)") }
+        .Option { inner } => {
+            let v = "__bg_opt_$depth"
+            out.push("${pad}match $expr {")
+            out.push("${pad}    .Some($v) => {")
+            out.push("${pad}        w.write_bool(true)")
+            push_blood_write(mut out, inner.view(), v, "${pad}        ", depth + 1)
+            out.push("${pad}    }")
+            out.push("${pad}    .None => { w.write_bool(false) }")
+            out.push("${pad}}")
+        }
+        .List { inner } => {
+            let i = "__bg_i_$depth"
+            let n = "__bg_n_$depth"
+            out.push("${pad}let $n = std.num.min($expr.len(), 0xFFFFFFFFu64)")
+            out.push("${pad}w.write_u32($n.to_u32())")
+            out.push("${pad}for $i in 0..$n {")
+            push_blood_write(mut out, inner.view(), "$expr[$i]", "${pad}    ", depth + 1)
+            out.push("${pad}}")
+        }
+    }
+}
+
+priv fn push_blood_read(mut out: Vec<str>, s: BridgeSchema, ty: Type, name: str, pad: str, depth: u64) {
+    match ty {
+        .Scalar { scalar } => {
+            out.push("${pad}let .Some($name) = r.read_${scalar_name(scalar)}(data) else { return .None }")
+        }
+        .Enum { name: enum_name } => {
+            let tag = "__bg_tag_${depth}_$name"
+            out.push("${pad}let .Some($tag) = r.read_u8(data) else { return .None }")
+            out.push("${pad}let .Some($name) = $enum_name.from_u8($tag) else { return .None }")
+        }
+        .Record { name: record } => {
+            out.push("${pad}let .Some($name) = $record.decode(mut r, data) else { return .None }")
+        }
+        .Option { inner } => {
+            let has = "__bg_has_${depth}_$name"
+            let some = "__bg_some_${depth}_$name"
+            let mv = if is_copy_type(s, inner.view()) { "" } else { "move " }
+            out.push("${pad}let .Some($has) = r.read_bool(data) else { return .None }")
+            out.push("${pad}let $name: Option<${blood_type(inner.view())}> = .None")
+            out.push("${pad}if $has {")
+            push_blood_read(mut out, s, inner.view(), some, "${pad}    ", depth + 1)
+            out.push("${pad}    $name = .Some($mv$some)")
+            out.push("${pad}}")
+        }
+        .List { inner } => {
+            let len = "__bg_len_${depth}_$name"
+            let el = "__bg_el_${depth}_$name"
+            let mv = if is_copy_type(s, inner.view()) { "" } else { "move " }
+            out.push("${pad}let .Some($len) = r.read_u32(data) else { return .None }")
+            out.push("${pad}if $len.to_u64() > r.remaining(data) { return .None }")
+            out.push("${pad}let $name = Vec.with_capacity<${blood_type(inner.view())}>($len.to_u64())")
+            out.push("${pad}for _ in 0..$len.to_u64() {")
+            push_blood_read(mut out, s, inner.view(), el, "${pad}    ", depth + 1)
+            out.push("${pad}    $name.push($mv$el)")
+            out.push("${pad}}")
+        }
+    }
+}
+
+/// Emit a struct with its encoder and decoder, plus `decode_<name>` for whole-slice payloads.
+priv fn push_blood_struct(
+    mut out: Vec<str>,
+    s: BridgeSchema,
+    name: str,
+    fields: Vec<FieldDef>,
+    doc: str,
+    standalone: bool,
+) {
+    let copy = is_copy_struct(s, fields)
+    let mv = if copy { "" } else { "move " }
+    out.push("/// $doc")
+    if copy { out.push("@derive(Copy)") }
+    out.push("pub struct $name {")
+    for f in fields {
+        out.push("    /// ${or_else(f.doc, "Field `${f.name}`.")}")
+        out.push("    pub ${f.name}: ${blood_type(f.ty)} = ${blood_default(s, f)}")
+    }
+    out.push("}")
+    out.push("")
+
+    out.push("/// Encode `$name` into a little-endian `blood_bridge.BinWriter`.")
+    out.push("pub fn $name.encode(v: $name, mut w: blood_bridge.BinWriter) {")
+    if fields.is_empty() {
+        out.push("    let _ = v")
+        out.push("    let _ = w")
+    }
+    for f in fields { push_blood_write(mut out, f.ty, "v.${f.name}", "    ", 0) }
+    out.push("}")
+    out.push("")
+
+    out.push("/// Decode `$name` from a `blood_bridge.BinReader` over `data`.")
+    out.push("pub fn $name.decode(mut r: blood_bridge.BinReader, data: [u8]) -> Option<$name> {")
+    if fields.is_empty() {
+        out.push("    let _ = r")
+        out.push("    let _ = data")
+        out.push("    .Some($name {})")
+    } else {
+        for f in fields { push_blood_read(mut out, s, f.ty, "__bg_f_${f.name}", "    ", 0) }
+        out.push("    let out = $name {")
+        for f in fields {
+            let field_mv = if is_copy_type(s, f.ty) { "" } else { "move " }
+            out.push("        ${f.name}: ${field_mv}__bg_f_${f.name}")
+        }
+        out.push("    }")
+        out.push("    .Some(${mv}out)")
+    }
+    out.push("}")
+    out.push("")
+
+    if standalone {
+        out.push("/// Decode `$name` from a complete standalone byte slice (rejecting trailing bytes).")
+        out.push("pub fn decode_${to_snake_case(name)}(data: [u8]) -> Option<$name> {")
+        out.push("    let r = blood_bridge.BinReader.new()")
+        out.push("    let .Some(out) = $name.decode(mut r, data) else { return .None }")
+        out.push("    if !r.is_eof(data) { return .None }")
+        out.push("    .Some(${mv}out)")
+        out.push("}")
+        out.push("")
+    }
+}
+
+priv fn push_blood_enum(mut out: Vec<str>, e: EnumDef) {
+    let name = e.name.clone()
+    out.push("/// ${or_else(e.doc, name)}")
+    out.push("@derive(Copy)")
+    out.push("pub enum $name {")
+    for v in e.variants {
+        if !v.doc.is_empty() { out.push("    /// ${v.doc}") }
+        out.push("    ${v.name}")
+    }
+    out.push("}")
+    out.push("")
+
+    out.push("/// Convert `$name` to its wire `u8` tag.")
+    out.push("pub fn $name.to_u8(v: $name) -> u8 {")
+    out.push("    match v {")
+    for v in e.variants { out.push("        .${v.name} => ${v.tag}u8") }
+    out.push("    }")
+    out.push("}")
+    out.push("")
+
+    out.push("/// Decode `$name` from its wire `u8` tag.")
+    out.push("pub fn $name.from_u8(tag: u8) -> Option<$name> {")
+    out.push("    match tag {")
+    for v in e.variants { out.push("        ${v.tag}u8 => .Some(.${v.name})") }
+    out.push("        _ => .None")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_blood_rpc(mut out: Vec<str>, s: BridgeSchema, rpc: RpcDef) {
+    let reply = "${rpc.name}Reply"
+    push_blood_struct(mut out, s, "${rpc.name}Request", rpc.request, "Request payload for RPC `${rpc.name}`.", true)
+    push_blood_struct(mut out, s, reply, rpc.reply, "Reply payload for RPC `${rpc.name}`.", true)
+    out.push("/// Encode `$reply` into a C-ABI reply buffer. Returns the exact required byte length")
+    out.push("/// and writes nothing when `out.len()` is smaller than required.")
+    out.push("pub fn write_${to_snake_case(rpc.name)}_reply(reply: $reply, mut out: [u8]) -> u32 {")
+    out.push("    let w = blood_bridge.BinWriter.new()")
+    out.push("    reply.encode(mut w)")
+    out.push("    let n = w.bytes.len()")
+    out.push("    if n > out.len() { return n.to_u32() }")
+    out.push("    for i in 0..n { out[i] = w.bytes[i] }")
+    out.push("    n.to_u32()")
+    out.push("}")
+    out.push("")
+}
+
+priv fn push_blood_event(mut out: Vec<str>, s: BridgeSchema, ev: EventDef) {
+    let payload = "${ev.name}Event"
+    push_blood_struct(mut out, s, payload, ev.fields, or_else(ev.doc, "Event payload for `${ev.name}`."), true)
+    out.push("/// Push `$payload` into a `blood_bridge.EventOutbox`.")
+    out.push("pub fn emit_${to_snake_case(ev.name)}(mut outbox: blood_bridge.EventOutbox, action_id: u32, payload: $payload) {")
+    out.push("    let w = blood_bridge.BinWriter.new()")
+    out.push("    payload.encode(mut w)")
+    out.push("    outbox.push(EV_${to_screaming_snake(ev.name)}, action_id, w.bytes.view_of())")
+    out.push("}")
+    out.push("")
+}
+
+/// Join emitted lines into a file body that ends in exactly one newline.
+priv fn finish_file(lines: Vec<str>) -> str {
+    let out = std.text.join(lines, "\n").trim_end()
+    out.push("\n")
+    out
+}
+
+/// Generate the Blood half of `schema`'s protocol.
+pub fn generate_blood(schema: BridgeSchema) -> str {
+    let out: Vec<str> = [
+        "// @generated by blood-bindgen. Do not edit manually."
+        "/// Generated binary bridge protocol for `${schema.package}`."
+        "namespace ${schema.blood_namespace}"
+        ""
+    ]
+    if !schema.rpcs.is_empty() {
+        out.push("// Mode A RPC operation tags.")
+        for r in schema.rpcs {
+            out.push("/// ${or_else(r.doc, "RPC op ${r.name}.")}")
+            out.push("pub const RPC_${to_screaming_snake(r.name)}: u32 = ${r.op}u32")
+        }
+        out.push("")
+    }
+    if !schema.events.is_empty() {
+        out.push("// Semantic event tags emitted through `blood_bridge.EventOutbox`.")
+        for ev in schema.events {
+            out.push("/// ${or_else(ev.doc, "Event tag ${ev.name}.")}")
+            out.push("pub const EV_${to_screaming_snake(ev.name)}: u32 = ${ev.tag}u32")
+        }
+        out.push("")
+    }
+    if !schema.widgets.is_empty() {
+        out.push("// Mode B widget node kind tags inside `BWT1` binary trees.")
+        for w in schema.widgets {
+            out.push("/// ${or_else(w.doc, "Widget kind tag for ${w.name}.")}")
+            out.push("pub const KIND_${to_screaming_snake(w.name)}: u16 = ${w.tag}u16")
+        }
+        out.push("")
+    }
+    for e in schema.enums { push_blood_enum(mut out, e) }
+    for r in schema.records {
+        push_blood_struct(mut out, schema, r.name, r.fields, or_else(r.doc, "Shared binary record `${r.name}`."), false)
+    }
+    for r in schema.rpcs { push_blood_rpc(mut out, schema, r) }
+    for ev in schema.events { push_blood_event(mut out, schema, ev) }
+    for w in schema.widgets {
+        let doc = or_else(w.doc, "Decoded binary properties for `${w.name}`.")
+        push_blood_struct(mut out, schema, "${w.name}Props", w.fields, doc, true)
+    }
+    finish_file(out)
+}

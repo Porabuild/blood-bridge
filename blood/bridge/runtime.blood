@@ -256,9 +256,14 @@ pub fn BridgeHost.configure<Msg>(
         host.tier = norm_tier
         host.surface.win.set_pixel_scale(sc)
         host.surface.shell.core.theme = if dark { .Dark } else { .Light }
-        host.surface.win.invalidate()
-        host.gpu_dirty = true
+        host.invalidate()
     }
+}
+
+/// Redraw on the next step, in both tiers. Call it after changing the model outside `step` or `edit`.
+pub fn BridgeHost.invalidate<Msg>(mut host: BridgeHost<Msg>) {
+    host.surface.win.invalidate()
+    host.gpu_dirty = true
 }
 
 /// Resize the logical surface viewport in points.
@@ -269,8 +274,7 @@ pub fn BridgeHost.resize<Msg>(mut host: BridgeHost<Msg>, width: f32, height: f32
         host.width = w
         host.height = h
         host.pending_resize = true
-        host.surface.win.invalidate()
-        host.gpu_dirty = true
+        host.invalidate()
     }
 }
 
@@ -304,8 +308,7 @@ pub fn BridgeHost.set_preedit<Msg>(
     if fid.is_none() { return false }
     let changed = host.surface.win.eph.set_preedit(fid, utf8, cursor_start, cursor_end)
     if changed {
-        host.surface.win.invalidate()
-        host.gpu_dirty = true
+        host.invalidate()
     }
     changed
 }
@@ -314,8 +317,7 @@ pub fn BridgeHost.set_preedit<Msg>(
 pub fn BridgeHost.clear_preedit<Msg>(mut host: BridgeHost<Msg>) -> bool {
     let cleared = host.surface.win.eph.clear_preedit()
     if cleared {
-        host.surface.win.invalidate()
-        host.gpu_dirty = true
+        host.invalidate()
     }
     cleared
 }
@@ -1767,6 +1769,36 @@ pub fn BridgeHost.copy_pixels<Msg>(host: BridgeHost<Msg>, format: u32, mut out: 
     for i in 0..n {
         out[i] = host.gpu_bgra[i]
     }
+    n.to_u32()
+}
+
+/// What a custom RPC hook did with an operation.
+@derive(Copy)
+pub enum RpcOutcome {
+    /// Not an operation this module knows; the host gets an empty reply.
+    Unhandled
+    /// Answered without changing the model, so nothing is redrawn.
+    ReadOnly
+    /// The model changed; the module redraws before it replies.
+    Changed
+}
+
+/// Write the last frame's header with current event and clipboard state, for calls that do not step.
+pub fn BridgeHost.write_current_header<Msg>(mut host: BridgeHost<Msg>, mut hdr_out: [u32]) -> u32 {
+    host.last_header.events = host.outbox.items.len().to_u32()
+    host.last_header.event_bytes = host.outbox.payload.len().to_u32()
+    if host.pending_clipboard.is_none() && !host.surface.win.clipboard_dirty {
+        host.last_header.flags = host.last_header.flags & (0xffffffffu32 ^ FLAG_CLIPBOARD_DIRTY)
+    }
+    write_header(host.last_header, mut hdr_out)
+}
+
+/// Copy an encoded RPC reply into a C-ABI buffer. Returns the exact required byte length and
+/// writes nothing when `out` is smaller than that.
+pub fn write_reply(reply: [u8], mut out: [u8]) -> u32 {
+    let n = reply.len()
+    if n > out.len() { return n.to_u32() }
+    for i in 0..n { out[i] = reply[i] }
     n.to_u32()
 }
 

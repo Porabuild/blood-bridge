@@ -1,13 +1,20 @@
 [package]
 name = "blood-bridge-counter-example"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 publish = false
 
+[features]
+# Build the Blood module from build.rs and run against it. Needs the Blood compiler.
+live = []
+
 [dependencies]
 blood-bridge = { path = "../../../crates/blood-bridge" }
+
+[build-dependencies]
+blood-bridge-build = { path = "../../../crates/blood-bridge-build" }
 
 [lints.rust]
 unsafe_code = "forbid"

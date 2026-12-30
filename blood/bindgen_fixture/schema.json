@@ -1,0 +1,311 @@
+{
+  "schema_version": 1,
+  "package": "bindgen_fixture",
+  "blood_namespace": "bindgen_fixture",
+  "rust_module_doc": "Generated bridge protocol covering every blood-bindgen feature.",
+  "module": {
+    "model": "FixtureModel",
+    "msg": "FixtureMsg",
+    "draw": "draw_fixture",
+    "draw_gpu": "draw_fixture_gpu",
+    "update": "on_fixture",
+    "session": "FixtureSession",
+    "hooks": {
+      "create": "create_fixture",
+      "configure": "configure_fixture",
+      "step": "step_fixture",
+      "edit": "edit_fixture",
+      "rpc": "rpc_fixture"
+    },
+    "provide": ["std.sys.Host"]
+  },
+  "enums": [
+    {
+      "name": "Emphasis",
+      "doc": "Visual emphasis level.",
+      "variants": [
+        {
+          "name": "Primary",
+          "tag": 0,
+          "doc": "Filled primary emphasis."
+        },
+        {
+          "name": "Secondary",
+          "tag": 1
+        },
+        {
+          "name": "Danger",
+          "tag": 2
+        }
+      ]
+    }
+  ],
+  "records": [
+    {
+      "name": "ColumnSpec",
+      "doc": "Tabular column definition.",
+      "fields": [
+        {
+          "name": "key",
+          "type": "str",
+          "default": ""
+        },
+        {
+          "name": "label",
+          "type": "str",
+          "default": ""
+        },
+        {
+          "name": "width",
+          "type": "f32",
+          "default": 120.0
+        },
+        {
+          "name": "sortable",
+          "type": "bool",
+          "default": true
+        }
+      ]
+    },
+    {
+      "name": "LargeMetrics",
+      "doc": "Non-Copy all-scalar record exceeding 48 bytes.",
+      "fields": [
+        {
+          "name": "m0",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m1",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m2",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m3",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m4",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m5",
+          "type": "f64",
+          "default": 0.0
+        },
+        {
+          "name": "m6",
+          "type": "f64",
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "name": "Limits",
+      "doc": "Integer and float literal edge cases.",
+      "fields": [
+        {
+          "name": "low",
+          "type": "i64",
+          "default": -9223372036854775808
+        },
+        {
+          "name": "high",
+          "type": "u64",
+          "default": 18446744073709551615
+        },
+        {
+          "name": "small",
+          "type": "i32",
+          "default": -2147483648
+        },
+        {
+          "name": "byte",
+          "type": "u8",
+          "default": 255
+        },
+        {
+          "name": "port",
+          "type": "u16",
+          "default": 65535
+        },
+        {
+          "name": "huge",
+          "type": "f64",
+          "default": 1e+16
+        },
+        {
+          "name": "tiny",
+          "type": "f64",
+          "default": 1e-05
+        },
+        {
+          "name": "text",
+          "type": "str",
+          "default": "tab\t \"q\" \\ é🌸"
+        }
+      ]
+    }
+  ],
+  "rpcs": [
+    {
+      "name": "SetFilter",
+      "op": 1,
+      "doc": "Update backend search filter.",
+      "request": [
+        {
+          "name": "query",
+          "type": "str",
+          "default": ""
+        },
+        {
+          "name": "limit",
+          "type": "option<u32>"
+        }
+      ],
+      "reply": [
+        {
+          "name": "total",
+          "type": "u32",
+          "default": 0
+        },
+        {
+          "name": "matched",
+          "type": "u32",
+          "default": 0
+        },
+        {
+          "name": "scores",
+          "type": "vec<f64>"
+        }
+      ]
+    },
+    {
+      "name": "Ping",
+      "read_only": true,
+      "op": 2,
+      "request": [],
+      "reply": [
+        {
+          "name": "limits",
+          "type": "Limits"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "RowActivated",
+      "tag": 1,
+      "doc": "Fired when user activates a row.",
+      "fields": [
+        {
+          "name": "row_index",
+          "type": "u32",
+          "default": 0
+        },
+        {
+          "name": "label",
+          "type": "str",
+          "default": ""
+        }
+      ]
+    }
+  ],
+  "widgets": [
+    {
+      "name": "ActionButton",
+      "tag": 10,
+      "family": "buttons",
+      "blood_fn": "acme.button",
+      "interactive": true,
+      "fields": [
+        {
+          "name": "label",
+          "type": "str",
+          "required": true,
+          "doc": "Button text."
+        },
+        {
+          "name": "emphasis",
+          "type": "Emphasis",
+          "default": "Primary"
+        },
+        {
+          "name": "disabled",
+          "type": "bool",
+          "default": false
+        },
+        {
+          "name": "badge",
+          "type": "option<str>"
+        }
+      ]
+    },
+    {
+      "name": "DataGrid",
+      "tag": 11,
+      "family": "display",
+      "blood_fn": "acme.data_grid",
+      "interactive": true,
+      "fields": [
+        {
+          "name": "columns",
+          "type": "vec<ColumnSpec>"
+        },
+        {
+          "name": "columns_len",
+          "type": "u32",
+          "default": 0
+        },
+        {
+          "name": "rows",
+          "type": "vec<vec<str>>"
+        },
+        {
+          "name": "selected_row",
+          "type": "option<u32>"
+        },
+        {
+          "name": "tags",
+          "type": "option<vec<str>>"
+        },
+        {
+          "name": "metrics",
+          "type": "option<LargeMetrics>"
+        },
+        {
+          "name": "raw_meta",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "CalendarYearPicker",
+      "tag": 12,
+      "family": "dates",
+      "blood_fn": "acme.calendar_year_picker",
+      "interactive": false,
+      "fields": [
+        {
+          "name": "min_year",
+          "type": "i32",
+          "default": 1970
+        },
+        {
+          "name": "emphasis",
+          "type": "Emphasis",
+          "default": "Danger"
+        }
+      ]
+    }
+  ]
+}

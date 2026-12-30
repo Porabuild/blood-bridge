@@ -19,8 +19,12 @@ def check_versions() -> tuple[str, list[str]]:
     targets = (
         ("blood/bridge/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
         ("examples/counter/blood/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
-        ("tools/blood-bindgen/pyproject.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
+        ("blood/bindgen/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
+        ("blood/bindgen/cli.blood", r'^pub const VERSION: str = "(\d+\.\d+\.\d+)"$'),
+        ("blood/bindgen_cli/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
+        ("blood/bindgen_fixture/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
+        ("crates/blood-bridge-build/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge-rune/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge-gpui/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("examples/counter/rust/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
@@ -40,12 +44,13 @@ def check_versions() -> tuple[str, list[str]]:
 
     version = unique[0]
     tag = f"v{version}"
-    readme_tags = re.findall(r"Porabuild/blood-bridge\.git[^\n\"']*(v\d+\.\d+\.\d+)", _read("README.md"))
-    if not readme_tags:
-        errors.append("README.md: missing vX.Y.Z install tag references")
-    for t in readme_tags:
-        if t != tag:
-            errors.append(f"README.md: found {t}, expected {tag}")
+    for doc in ("README.md", "blood/bindgen/README.md"):
+        tags = re.findall(r'Porabuild/blood-bridge\.git", tag\s*[:=]\s*"(v\d+\.\d+\.\d+)"', _read(doc))
+        if not tags:
+            errors.append(f"{doc}: missing vX.Y.Z install tag references")
+        for t in tags:
+            if t != tag:
+                errors.append(f"{doc}: found {t}, expected {tag}")
     if f"## [{version}]" not in _read("CHANGELOG.md"):
         errors.append(f"CHANGELOG.md: missing heading '## [{version}]'")
     if f"`v{version}`" not in _read("README.md"):
