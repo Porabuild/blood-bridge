@@ -14,7 +14,9 @@ and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `blood-bindgen generate --exports-out` writes all 23 `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
+- `blood-bindgen generate --exports-out` writes all 23 `blood_bridge_*` exports from an optional `module` block in the schema, with hooks for create, configure, step, edit, and custom RPCs, and a `provide` list for host services such as files and network ([guide](blood/bindgen/README.md#generate-the-exports)). `examples/counter` uses it.
+- `blood-bindgen init` creates a project with a Blood module and a Rust host that runs with `cargo run`.
+- `blood-bridge-build`: a `build.rs` helper that regenerates bindings and builds the Blood module. `cargo run -p blood-bridge-counter-example --features live` uses it.
 - RPCs can be marked `"read_only": true`: their handlers cannot change the model, and answering them does not redraw.
 - `blood_bridge`: `BridgeHost.invalidate`, `BridgeHost.write_current_header`, `write_reply`, and `RpcOutcome`.
 - `blood_bindgen` can be fetched as a Blood package, so projects can pin the generator in `package.lock`.

@@ -24,6 +24,7 @@ def check_versions() -> tuple[str, list[str]]:
         ("blood/bindgen_cli/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
         ("blood/bindgen_fixture/package.blood", r'^\s*version:\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
+        ("crates/blood-bridge-build/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge-rune/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("crates/blood-bridge-gpui/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),
         ("examples/counter/rust/Cargo.toml", r'^version\s*=\s*"(\d+\.\d+\.\d+)"$'),

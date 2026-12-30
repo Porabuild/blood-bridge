@@ -15,7 +15,44 @@ It is written in Blood and has no dependencies.
 | `blood/bindgen_cli` | The `blood-bindgen` program |
 | `blood/bindgen_fixture` | Generated code for a schema that uses every feature, with tests |
 
-## Use it from your project
+## Start a new project
+
+```sh
+blood-bindgen init my_app
+cd my_app
+cargo run
+```
+
+This writes a Blood module, its schema, and a Rust host that builds and calls it. `init` never overwrites files.
+
+## Use it from a Rust build
+
+A Rust host can regenerate the bindings and build the module from `build.rs`, with nothing else to install but Blood:
+
+```toml
+[build-dependencies]
+blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
+```
+
+```rust
+// build.rs
+use blood_bridge_build::{Bindgen, Module};
+
+fn main() {
+    Module::new("my_module")
+        .bindgen(
+            Bindgen::new("module/schema.json")
+                .blood_out("module/protocol_gen.blood")
+                .exports_out("module/exports_gen.blood")
+                .rust_out("src/protocol_gen.rs"),
+        )
+        .build();
+}
+```
+
+The host loads the library from `env!("BLOOD_MODULE_MY_MODULE")`. Paths start at `Cargo.toml`; if `workspace.blood` is elsewhere, add `.workspace("../..")`. The helper builds the generator from its own checkout, so the two always match, and it can regenerate code even while the module does not compile. To ship the host, copy the library next to the executable and load it from there.
+
+## Use it from a Blood workspace
 
 **As a dependency**, so the generator version is pinned in `package.lock`. Make a small workspace member:
 
@@ -52,7 +89,7 @@ The `main` has to be yours: Blood lets only a project's own packages provide hos
 
 **As a binary**, from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest) (Linux x64, macOS arm64, Windows x64).
 
-`blood run` first loads the whole workspace, so it cannot regenerate code while the workspace fails to load. The binary can.
+`blood run` first loads the whole workspace, so it cannot regenerate code while the workspace fails to load. The binary and `build.rs` can.
 
 ## Generate the exports
 
@@ -86,12 +123,27 @@ Optional keys:
 | `hooks.create` | Build the session yourself: read the init payload, set reduced motion, or build a model that has no defaults. Without it the model is `Model {}` with full motion. |
 | `hooks.configure` | Read the configure payload. Runs after the host has the new theme, scale, and tier; call `s.host.invalidate()` if the model changed. |
 | `hooks.step` | Wrap every step, including those after edits and RPCs. Call `bridge_step` for the standard one. |
-| `hooks.edit` | Wrap text edits. Call `bridge_edit` for the standard one. |
+| `hooks.edit` | Wrap text edits. Call `bridge_edit` for the standard one, and return whether the edit was accepted. |
 | `hooks.rpc` | Handle operations that are not in `rpcs`, such as `OP_COMMIT_TREE` in Mode B. Return `.Changed`, `.ReadOnly`, or `.Unhandled`. |
+| `provide` | Layers the exports give to handlers and hooks, such as `["std.sys.Host"]` |
 
 [`blood/bindgen_fixture`](../bindgen_fixture/fixture_module.blood) uses all of them.
 
-Handlers and hooks cannot use host services such as `std.sys.Fs`: in Blood only the export itself can provide them, and the generated exports provide just `ui.WindowHost`.
+### Files, network, and other services
+
+In Blood only an export can provide host services, so list the layers your code needs in the `module` block:
+
+```json
+"provide": ["std.sys.Host"]
+```
+
+Handlers and hooks can then ask for any service those layers contain:
+
+```blood
+priv fn handle_load(mut m: Model, mut outbox: blood_bridge.EventOutbox, move args: LoadRequest) -> LoadReply needs { std.sys.Fs }
+```
+
+`std.sys.Host` covers everything the standard library offers. To allow less, name single layers such as `std.sys.SystemFs`, or a `layer` of your own. `draw` and `update` never get services: do that work in an RPC or a `step` hook. Handlers run on the host's calling thread, so slow work blocks its UI.
 
 ## Options
 

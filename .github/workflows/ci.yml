@@ -45,6 +45,9 @@ jobs:
           - { label: macOS arm64, os: macos-15, ext: dylib, slug: macos-arm64 }
           - { label: Windows x64, os: windows-2025, ext: dll, slug: windows-x64 }
     runs-on: ${{ matrix.os }}
+    env:
+      # The commit a new project fetches blood-bridge from.
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +91,13 @@ jobs:
             -o "${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}"
           COUNTER_BRIDGE_LIB="${RUNNER_TEMP}/libcounter_demo.${{ matrix.ext }}" \
             cargo run -p blood-bridge-counter-example --locked
+          cargo run -p blood-bridge-counter-example --features live --locked
+          git diff --exit-code
+          "${RUNNER_TEMP}/bindgen/blood-bindgen" init "${RUNNER_TEMP}/my_app" --git-url "https://github.com/${GITHUB_REPOSITORY}.git" --git-rev "${HEAD_SHA}"
+          cd "${RUNNER_TEMP}/my_app"
+          cargo run
+          cargo fmt --check
+          blood test module
       - name: Check, lint, test, verify generated code, and run live Rust host (Windows)
         if: runner.os == 'Windows'
         shell: cmd
@@ -110,6 +120,13 @@ jobs:
           blood build counter_demo --emit cdylib --release --rt-prefix blood_bridge -o "%RUNNER_TEMP%\counter_demo.dll" || exit /b 1
           set "COUNTER_BRIDGE_LIB=%RUNNER_TEMP%\counter_demo.dll"
           cargo run -p blood-bridge-counter-example --locked || exit /b 1
+          set "COUNTER_BRIDGE_LIB="
+          cargo run -p blood-bridge-counter-example --features live --locked || exit /b 1
+          git diff --exit-code || exit /b 1
+          "%RUNNER_TEMP%\bindgen\blood-bindgen.exe" init "%RUNNER_TEMP%\my_app" --git-url "https://github.com/%GITHUB_REPOSITORY%.git" --git-rev "%HEAD_SHA%" || exit /b 1
+          cd /d "%RUNNER_TEMP%\my_app" || exit /b 1
+          cargo run || exit /b 1
+          blood test module || exit /b 1
       - name: Upload blood-bindgen release binary
         if: inputs.build_release_artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

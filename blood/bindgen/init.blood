@@ -85,11 +85,12 @@ priv enum Msg {
 
 priv struct Model {
     count: i32 = 0
+    label: str = "Count"
 }
 
 priv fn draw(m: Model, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
-        v.button("increment", "Count: ${m.count}", Msg.Increment)
+        v.button("increment", "${m.label}: ${m.count}", Msg.Increment)
     }
 }
 
@@ -177,7 +178,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let frame = session.frame();
-    println!("frame: {} quads, {} text runs", frame.quads.len(), frame.runs.len());
+    println!(
+        "frame: {} quads, {} text runs",
+        frame.quads.len(),
+        frame.runs.len()
+    );
     Ok(())
 }
 "#

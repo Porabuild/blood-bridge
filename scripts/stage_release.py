@@ -40,10 +40,12 @@ def build_release_notes(version: str) -> str:
         "```toml\n"
         f'blood-bridge = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
         f'blood-bridge-rune = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
-        f'blood-bridge-gpui = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
+        f'blood-bridge-gpui = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n\n'
+        "[build-dependencies]\n"
+        f'blood-bridge-build = {{ git = "https://github.com/Porabuild/blood-bridge.git", tag = "{tag}" }}\n'
         "```\n\n"
         "### `blood-bindgen`\n\n"
-        "Download the archive for your platform below, or add the generator to a Blood workspace:\n\n"
+        "Download the archive for your platform below and run `blood-bindgen init my_app`, or add the generator to a Blood workspace:\n\n"
         "```blood\n"
         f'Dep {{ name: "blood_bindgen", source: .Git {{ url: "https://github.com/Porabuild/blood-bridge.git", tag: "{tag}", path: "blood/bindgen" }}, caps: [.Fs, .Process, .Stdio] }}\n'
         "```\n\n"

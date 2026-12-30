@@ -44,6 +44,7 @@ cargo test --workspace --locked -- --test-threads=2
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo check -p blood-bridge --locked --target wasm32-unknown-unknown --lib
 COUNTER_BRIDGE_LIB=./counter_demo.dll cargo run -p blood-bridge-counter-example --locked
+cargo run -p blood-bridge-counter-example --features live --locked  # the same through build.rs
 ```
 
 ## Pull Requests

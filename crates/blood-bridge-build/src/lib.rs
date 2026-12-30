@@ -1,17 +1,15 @@
 //! Builds a Blood module from a Rust host's `build.rs`.
 //!
 //! ```no_run
-//! // build.rs
-//! fn main() {
-//!     blood_bridge_build::Module::new("my_module")
-//!         .bindgen(
-//!             blood_bridge_build::Bindgen::new("module/schema.json")
-//!                 .blood_out("module/protocol_gen.blood")
-//!                 .exports_out("module/exports_gen.blood")
-//!                 .rust_out("src/protocol_gen.rs"),
-//!         )
-//!         .build();
-//! }
+//! // In build.rs, inside `main`:
+//! blood_bridge_build::Module::new("my_module")
+//!     .bindgen(
+//!         blood_bridge_build::Bindgen::new("module/schema.json")
+//!             .blood_out("module/protocol_gen.blood")
+//!             .exports_out("module/exports_gen.blood")
+//!             .rust_out("src/protocol_gen.rs"),
+//!     )
+//!     .build();
 //! ```
 //!
 //! The host then loads the library from the path in `env!("BLOOD_MODULE_MY_MODULE")`:

@@ -59,12 +59,23 @@ flowchart LR
 | [`crates/blood-bridge/`](crates/blood-bridge) | `blood-bridge` | Rust 2024 (`1.101`), **0 deps** | Dynamic loader (`LoadLibraryW` / `dlopen`), `BridgeSession`, `WidgetTree`, `HostVTable` |
 | [`crates/blood-bridge-rune/`](crates/blood-bridge-rune) | `blood-bridge-rune` | Rust 2024 (`1.101`), `blood-bridge`, `rune` | Rune Tier 1/2 adapter with anchored `El::portal` & `WakeKey` |
 | [`crates/blood-bridge-gpui/`](crates/blood-bridge-gpui) | `blood-bridge-gpui` | Rust 2024 (`1.101`), `blood-bridge`, `gpui = "=0.3.0"` | GPUI Tier 1/2 adapter with `gpui::deferred`, UTF-16 IME, Windows Medium font parity |
+| [`crates/blood-bridge-build/`](crates/blood-bridge-build) | `blood-bridge-build` | Rust 2024 (`1.101`), **0 deps** | `build.rs` helper: regenerates bindings and builds the Blood module |
 | [`blood/bindgen/`](blood/bindgen) | `blood-bindgen` | Blood `0.0.25`, **0 deps** | Schema-to-Blood + Rust binary codec, builder & C-ABI export generator (`--check` CI drift gate) |
 | [`examples/counter/`](examples/counter) | `counter_demo` | Blood + Rust | End-to-end runnable Mode A cdylib + Rust FFI host showcase |
 
 ---
 
 ## Quick Start
+
+With Blood `0.0.25`, Rust `1.101`, and `blood-bindgen` from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest):
+
+```sh
+blood-bindgen init my_app
+cd my_app
+cargo run
+```
+
+That is a complete project: a Blood module, its schema, and a Rust host whose `build.rs` regenerates the bindings and builds the module. To add blood-bridge to an existing project instead:
 
 ### 1. Add Dependencies (`v0.2.0`)
 
@@ -84,9 +95,12 @@ Dep {
 blood-bridge = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
 blood-bridge-rune = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
 blood-bridge-gpui = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
+
+[build-dependencies]
+blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.0" }
 ```
 
-**`blood-bindgen` generator:** download the binary for your platform from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest), or pin it as a Blood dependency ([setup](blood/bindgen/README.md#use-it-from-your-project)):
+**`blood-bindgen` generator:** download the binary for your platform from the [latest release](https://github.com/Porabuild/blood-bridge/releases/latest), or pin it as a Blood dependency ([setup](blood/bindgen/README.md#use-it-from-a-blood-workspace)):
 
 ```blood
 Dep {
@@ -101,20 +115,9 @@ Dep {
 ### 2. Run the Included Mode A Counter Example
 
 ```sh
-# 1. Verify schema codegen has zero drift
-blood pkg fetch
-blood run bindgen_cli.main -- generate \
-  --schema examples/counter/schema.json \
-  --blood-out examples/counter/blood/protocol_gen.blood \
-  --exports-out examples/counter/blood/exports_gen.blood \
-  --rust-out examples/counter/rust/src/protocol_gen.rs \
-  --check
-
-# 2. Build the Blood cdylib (use .so on Linux, .dylib on macOS, .dll on Windows)
-blood build counter_demo --emit cdylib --release --rt-prefix blood_bridge -o counter_demo.dll
-
-# 3. Call typed RPCs, decode events, inspect POD planes & NativeSlot from Rust
-COUNTER_BRIDGE_LIB=./counter_demo.dll cargo run -p blood-bridge-counter-example --locked
+# Regenerates the bindings, builds the Blood module, then calls typed RPCs, decodes events,
+# and inspects the frame from Rust
+cargo run -p blood-bridge-counter-example --features live --locked
 ```
 
 ### 3. Mount Inside Any Rust Host
