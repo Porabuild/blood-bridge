@@ -5,7 +5,9 @@ Generates matching Blood and Rust code from one JSON schema, for use with `blood
 - **Mode A (whole-module embed):** typed RPC requests and replies, events, enums, and records, plus a Rust `RpcClient`.
 - **Mode B (`BWT1` widget trees):** typed widget properties, fluent Rust builders, and Blood payload decoders. Widget docs and signatures can come from `blood --json map --sig --docs`.
 
-For either mode it can also write the module's 23 `blood_bridge_*` C-ABI exports.
+Names appear in both languages as the schema writes them. For lowercase enum variants, put `#[allow(non_camel_case_types)]` on the Rust module.
+
+For either mode it can also write the module's `blood_bridge_*` C-ABI exports.
 
 It is written in Blood and has no dependencies.
 
@@ -114,6 +116,8 @@ priv fn handle_increment(mut m: CounterModel, mut outbox: blood_bridge.EventOutb
 
 An RPC marked `"read_only": true` gets an immutable model and no outbox, and does not redraw. RPCs without request fields have no `args`.
 
+A request that does not decode never reaches a handler: the host gets `BridgeError::BadRequest`, and `BridgeError::UnknownOp` for an operation the module does not have.
+
 Optional keys:
 
 | Key | Use |
@@ -124,7 +128,7 @@ Optional keys:
 | `hooks.configure` | Read the configure payload. Runs after the host has the new theme, scale, and tier; call `s.host.invalidate()` if the model changed. |
 | `hooks.step` | Wrap every step, including those after edits and RPCs. Call `bridge_step` for the standard one. |
 | `hooks.edit` | Wrap text edits. Call `bridge_edit` for the standard one, and return whether the edit was accepted. |
-| `hooks.rpc` | Handle operations that are not in `rpcs`, such as `OP_COMMIT_TREE` in Mode B. Return `.Changed`, `.ReadOnly`, or `.Unhandled`. |
+| `hooks.rpc` | Handle operations that are not in `rpcs`, such as `OP_COMMIT_TREE` in Mode B. Return `.Changed`, `.ReadOnly`, `.BadRequest` for bytes that do not decode, or `.Unhandled`. |
 | `provide` | Layers the exports give to handlers and hooks, such as `["std.sys.Host"]` |
 
 [`blood/bindgen_fixture`](../bindgen_fixture/fixture_module.blood) uses all of them.
@@ -143,7 +147,35 @@ Handlers and hooks can then ask for any service those layers contain:
 priv fn handle_load(mut m: Model, mut outbox: blood_bridge.EventOutbox, move args: LoadRequest) -> LoadReply needs { std.sys.Fs }
 ```
 
-`std.sys.Host` covers everything the standard library offers. To allow less, name single layers such as `std.sys.SystemFs`, or a `layer` of your own. `draw` and `update` never get services: do that work in an RPC or a `step` hook. Handlers run on the host's calling thread, so slow work blocks its UI.
+`std.sys.Host` covers everything the standard library offers. To allow less, name single layers such as `std.sys.SystemFs`, or a `layer` of your own. `draw` and `update` never get services: do that work in an RPC or a `step` hook.
+
+### Slow work
+
+Handlers run on the host's calling thread, so a slow one blocks its UI. Mark such an RPC `"background": true` and write two functions instead of one:
+
+```blood
+// On a worker thread, without the model.
+priv fn handle_load_rows(move args: LoadRowsRequest) -> LoadRowsReply needs { std.sys.Fs }
+
+// Back on the UI thread, with the reply.
+priv fn apply_load_rows(mut m: Model, mut outbox: blood_bridge.EventOutbox, move reply: LoadRowsReply)
+```
+
+The Rust client gets two methods to match:
+
+```rust
+let call = client.start_load_rows(&request, move || wake_ui())?;
+// Later, on the UI thread:
+let reply = client.finish_load_rows(call)?;
+```
+
+Requests in flight are independent. Finish them in the order you want them applied, or drop one to ignore it. A reply finished after a hot reload or restart is applied to the new model.
+
+A module that writes its exports by hand needs `blood_bridge_run_background`, which runs the handler, and `blood_bridge_background_reply`, which returns its reply. `dispatch_rpc` then receives that reply as the request and applies it.
+
+## Keep the two sides in step
+
+Generated code carries a fingerprint of the wire format: names, numbers, types, and order, but not docs or defaults. The Rust `load` function and `RpcClient` refuse a module with another fingerprint (`BridgeError::SchemaMismatch`), instead of misreading its data. If the module writes its exports by hand, `blood_bridge_schema_fingerprint` is what reports it.
 
 ## Options
 

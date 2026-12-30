@@ -279,10 +279,15 @@ impl WidgetTree {
     }
 
     /// Append all nodes from `other` underneath `parent`, preserving internal parent links.
+    /// Returns the first new node, or `None` without a change when they do not fit.
     pub fn append_subtree(&mut self, parent: NodeId, other: &Self) -> Option<NodeId> {
         let bytes = other.finish();
         let decoded = decode_tree_envelope(&bytes)?;
         let base = self.node_count;
+        // Check for room first: a partly appended subtree would be worse than none.
+        if other.node_count > MAX_TREE_NODES - base {
+            return None;
+        }
         let mut first = None;
         for node in decoded.nodes {
             let mapped_parent = if node.parent == NodeId::ROOT {

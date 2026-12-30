@@ -1,8 +1,8 @@
 //! Canonical `blood-bridge` ABI types, POD frame primitives, and `HostVTable`.
 //!
-//! Layout and constants match `bindings/blood/packages/bridge/abi.blood` exactly.
+//! Layout and constants match `blood/bridge/abi.blood` exactly.
 
-pub const BRIDGE_ABI_VERSION: u32 = 1;
+pub const BRIDGE_ABI_VERSION: u32 = 2;
 pub const HEADER_WORDS: usize = 48;
 
 // Header flag bits (`header[1]`)
@@ -18,6 +18,18 @@ pub const FLAG_IME_ACTIVE: u32 = 1 << 8;
 pub const FLAG_IME_CANCEL: u32 = 1 << 9;
 pub const FLAG_GPU_PIXELS_READY: u32 = 1 << 10;
 pub const FLAG_DARK: u32 = 1 << 11;
+pub const FLAG_SCROLLED: u32 = 1 << 12;
+pub const FLAG_POPUP: u32 = 1 << 13;
+pub const FLAG_TAB_OUT: u32 = 1 << 14;
+
+// `blood_bridge_dispatch_rpc` results at or above `RPC_STATUS_MIN` are failures, not lengths.
+pub const RPC_STATUS_MIN: u32 = 0xFFFF_FF00;
+/// The module has no operation with this number.
+pub const RPC_UNKNOWN_OP: u32 = 0xFFFF_FFFF;
+/// The request bytes do not decode; the model is unchanged.
+pub const RPC_BAD_REQUEST: u32 = 0xFFFF_FFFE;
+/// No live session has this handle on the calling thread.
+pub const RPC_NO_SESSION: u32 = 0xFFFF_FFFD;
 
 // POD plane strides
 pub const QUAD_STRIDE_F32: usize = 23;
@@ -30,7 +42,7 @@ pub const RUN_STRIDE_F32: usize = 11;
 pub const RUN_STRIDE_U32: usize = 4;
 pub const CLIP_STRIDE_F32: usize = 8;
 pub const A11Y_STRIDE_F32: usize = 4;
-pub const A11Y_STRIDE_U32: usize = 6;
+pub const A11Y_STRIDE_U32: usize = 12;
 pub const SLOT_STRIDE_F32: usize = 12;
 pub const SLOT_STRIDE_U32: usize = 2;
 pub const EVENT_STRIDE_U32: usize = 4;
@@ -64,10 +76,14 @@ pub const STROKE_CAP_ROUND: u32 = 1;
 pub const SURFACE_VISIBLE: u32 = 1;
 pub const SURFACE_OVERLAY: u32 = 2;
 
-// A11y control flags (`ui.engine.A11yNode.flags`)
-pub const A11Y_DISABLED: u32 = 1;
-pub const A11Y_CHECKED: u32 = 2;
-pub const A11Y_EXPANDED: u32 = 4;
+// Accessibility flags (`ui.CHECKED`, ..., and `A11Y_CLICKABLE` of `abi.blood`)
+pub const A11Y_CHECKED: u32 = 1;
+pub const A11Y_EXPANDED: u32 = 2;
+pub const A11Y_SELECTED: u32 = 4;
+pub const A11Y_DISABLED: u32 = 8;
+pub const A11Y_SELECTABLE: u32 = 16;
+pub const A11Y_READ_ONLY: u32 = 32;
+pub const A11Y_CLICKABLE: u32 = 256;
 pub const CTRL_OVERLAY: u8 = 128;
 
 // `TextRun.align` bit masks
@@ -105,6 +121,16 @@ pub mod keys {
     pub const KEY_PAGE_UP: u32 = 63_276;
     pub const KEY_PAGE_DOWN: u32 = 63_277;
     pub const KEY_MENU: u32 = 63_280;
+
+    /// Whether Ctrl or Cmd with this letter edits text: select all, copy, cut, paste, redo, undo.
+    /// Blood keeps those. The host may want any other shortcut.
+    #[must_use]
+    pub const fn edits_text(letter: char) -> bool {
+        matches!(
+            letter.to_ascii_lowercase(),
+            'a' | 'c' | 'v' | 'x' | 'y' | 'z'
+        )
+    }
 }
 
 /// Host event kinds matching `ui.engine.EV_*`.
@@ -130,6 +156,8 @@ pub enum HostEventKind {
     Commit = 16,
     A11yAction = 17,
     KeyUp = 18,
+    /// Of the bridge, not of Blood's own windows.
+    PressOutside = 512,
 }
 
 /// Committed text editing operations matching `ui.web.EDIT_*`.
@@ -230,6 +258,58 @@ pub struct ImeState {
     pub selection_caret: u32,
 }
 
+/// What assistive technology asked Blood to do with a control (`ui.engine.A11Y_ACT_*`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11yAction {
+    Press = 1,
+    Focus = 2,
+}
+
+/// What an [`A11yNode`] is (`ui.engine.Role`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11yRole {
+    Group,
+    Grid,
+    ScrollView,
+    List,
+    ListItem,
+    Heading,
+    /// Plain text, in the node's label.
+    Label,
+    Button,
+    TextField,
+    Switch,
+    Dialog,
+    /// A [`NativeSlotRect`], which describes itself.
+    Embed,
+    RadioButton,
+    Image,
+}
+
+impl A11yRole {
+    /// Roles this crate does not know become [`Self::Group`].
+    #[must_use]
+    pub const fn from_wire(role: u32) -> Self {
+        match role {
+            1 => Self::Grid,
+            2 => Self::ScrollView,
+            3 => Self::List,
+            4 => Self::ListItem,
+            5 => Self::Heading,
+            6 => Self::Label,
+            7 => Self::Button,
+            8 => Self::TextField,
+            9 => Self::Switch,
+            10 => Self::Dialog,
+            11 => Self::Embed,
+            12 => Self::RadioButton,
+            13 => Self::Image,
+            _ => Self::Group,
+        }
+    }
+}
+
 /// High-level input event forwarded from any host framework into `BridgeSession`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BloodInput {
@@ -265,14 +345,34 @@ pub enum BloodInput {
         mods: u32,
     },
     Focus,
+    /// Like [`Self::Focus`], but the Tab key brought focus here: it goes to the first control, or
+    /// with `reverse` (Shift+Tab) to the last.
+    FocusByTab {
+        reverse: bool,
+    },
     Blur,
+    /// The user pressed something of the host's. While [`BridgeHeader::has_popup`] says so, this
+    /// closes a popup.
+    PressOutside,
     Resize {
         width: f32,
         height: f32,
     },
+    /// Press or focus the control with this [`A11yNode::id`].
+    Accessibility {
+        action: A11yAction,
+        id: u64,
+    },
 }
 
 impl BloodInput {
+    /// The pointer left the surface: Blood's own windows move it here.
+    pub const POINTER_AWAY: Self = Self::PointerMove {
+        x: -16.0,
+        y: -16.0,
+        mods: 0,
+    };
+
     /// Convert to Blood wire `(kind, mods, a, b)`.
     #[must_use]
     pub fn to_wire(&self) -> (u32, u32, i32, i32) {
@@ -305,12 +405,22 @@ impl BloodInput {
             Self::Key { code, mods } => (HostEventKind::Key as u32, mods, code as i32, 0),
             Self::Text { scalar, mods } => (HostEventKind::Text as u32, mods, 0, scalar as i32),
             Self::Focus => (HostEventKind::Focus as u32, 0, 0, 0),
+            Self::FocusByTab { reverse } => {
+                (HostEventKind::Focus as u32, 0, 1 + i32::from(reverse), 0)
+            }
             Self::Blur => (HostEventKind::Blur as u32, 0, 0, 0),
+            Self::PressOutside => (HostEventKind::PressOutside as u32, 0, 0, 0),
             Self::Resize { width, height } => (
                 HostEventKind::Resize as u32,
                 0,
                 (width * 16.0).round() as i32,
                 (height * 16.0).round() as i32,
+            ),
+            Self::Accessibility { action, id } => (
+                HostEventKind::A11yAction as u32,
+                action as u32,
+                id as u32 as i32,
+                (id >> 32) as u32 as i32,
             ),
         }
     }
@@ -353,6 +463,8 @@ pub struct BridgeHeader {
     pub focus_value_len: u32,
     pub frame_seq: u32,
     pub pixel_seq: u32,
+    /// Events lost since the session opened because Blood's outbox was full.
+    pub events_dropped: u32,
 }
 
 impl BridgeHeader {
@@ -399,6 +511,7 @@ impl BridgeHeader {
             focus_value_len: w[37],
             frame_seq: w[38],
             pixel_seq: w[39],
+            events_dropped: w[40],
         }
     }
 
@@ -436,6 +549,27 @@ impl BridgeHeader {
     #[must_use]
     pub const fn is_dark(&self) -> bool {
         (self.flags & FLAG_DARK) != 0
+    }
+
+    /// Whether a popup is open that closes when the user presses outside it. Tell it about presses
+    /// in the host with [`BloodInput::PressOutside`].
+    #[must_use]
+    pub const fn has_popup(&self) -> bool {
+        (self.flags & FLAG_POPUP) != 0
+    }
+
+    /// Whether the last event was a Tab key that went past the last control, or Shift+Tab past the
+    /// first. Nothing in Blood has focus anymore; move on to the host's next control.
+    #[must_use]
+    pub const fn tab_left(&self) -> bool {
+        (self.flags & FLAG_TAB_OUT) != 0
+    }
+
+    /// Whether the last event was a wheel event that scrolled something in Blood. If not, the
+    /// host can scroll its own content.
+    #[must_use]
+    pub const fn scrolled(&self) -> bool {
+        (self.flags & FLAG_SCROLLED) != 0
     }
 
     #[must_use]
@@ -704,6 +838,18 @@ impl Quad {
         self.effective_clip_rect(clips).map(|c| c.rect)
     }
 
+    /// The part of the quad its clip leaves visible, or `None` if that is empty.
+    #[must_use]
+    pub fn clipped_bounds(&self, clips: &[ClipRect]) -> Option<[f32; 4]> {
+        if self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+            return None;
+        }
+        match self.effective_clip(clips) {
+            Some(clip) => intersect(self.rect, clip),
+            None => Some(self.rect),
+        }
+    }
+
     #[must_use]
     pub fn is_gradient(&self) -> bool {
         self.kind == QUAD_KIND_GRADIENT
@@ -960,8 +1106,9 @@ impl TextRun {
     }
 }
 
-/// One semantic accessibility control emitted by Blood.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One node of Blood's accessibility tree: a control, text, or a container. Parents come before
+/// their children, and `rect` is relative to the surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct A11yNode {
     pub rect: [f32; 4],
     pub label_at: u32,
@@ -970,6 +1117,13 @@ pub struct A11yNode {
     pub value_len: u32,
     pub role: u32,
     pub flags: u32,
+    /// Stable across frames. Equals [`BridgeHeader::focus_id`] while the control has focus.
+    pub id: u64,
+    /// Id of the enclosing node, or 0.
+    pub parent: u64,
+    /// 1-based position among `set_size` siblings, or 0.
+    pub pos_in_set: u32,
+    pub set_size: u32,
 }
 
 impl A11yNode {
@@ -986,6 +1140,64 @@ impl A11yNode {
     #[must_use]
     pub const fn is_checked(&self) -> bool {
         (self.flags & A11Y_CHECKED) != 0
+    }
+
+    #[must_use]
+    pub const fn is_selected(&self) -> bool {
+        (self.flags & A11Y_SELECTED) != 0
+    }
+
+    #[must_use]
+    pub const fn is_selectable(&self) -> bool {
+        (self.flags & A11Y_SELECTABLE) != 0
+    }
+
+    /// Whether it is on, for what can be: a switch, a radio button, and anything checked.
+    #[must_use]
+    pub const fn checked(&self) -> Option<bool> {
+        let can_be = matches!(self.kind(), A11yRole::Switch | A11yRole::RadioButton);
+        if can_be || self.is_checked() {
+            Some(self.is_checked())
+        } else {
+            None
+        }
+    }
+
+    /// Whether it is selected, for what can be.
+    #[must_use]
+    pub const fn selected(&self) -> Option<bool> {
+        if self.is_selectable() || self.is_selected() {
+            Some(self.is_selected())
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        (self.flags & A11Y_READ_ONLY) != 0
+    }
+
+    /// Whether [`A11yAction::Press`] does something.
+    #[must_use]
+    pub const fn is_clickable(&self) -> bool {
+        (self.flags & A11Y_CLICKABLE) != 0 && !self.is_disabled()
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> A11yRole {
+        A11yRole::from_wire(self.role)
+    }
+
+    /// Whether assistive technology can learn anything from this node.
+    #[must_use]
+    pub const fn is_meaningful(&self) -> bool {
+        let named = self.label_len > 0 || self.value_len > 0;
+        match self.kind() {
+            A11yRole::Embed => false,
+            A11yRole::Group | A11yRole::Label => named,
+            _ => true,
+        }
     }
 
     #[must_use]
@@ -1043,16 +1255,17 @@ impl NativeSlotRect {
         if !self.has_clip() {
             return Some(self.rect);
         }
-        let x0 = self.rect[0].max(self.clip[0]);
-        let y0 = self.rect[1].max(self.clip[1]);
-        let x1 = (self.rect[0] + self.rect[2]).min(self.clip[0] + self.clip[2]);
-        let y1 = (self.rect[1] + self.rect[3]).min(self.clip[1] + self.clip[3]);
-        if x1 > x0 && y1 > y0 {
-            Some([x0, y0, x1 - x0, y1 - y0])
-        } else {
-            None
-        }
+        intersect(self.rect, self.clip)
     }
+}
+
+/// The part of `rect` inside `clip`, both as `[x, y, width, height]`.
+fn intersect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
+    let x0 = rect[0].max(clip[0]);
+    let y0 = rect[1].max(clip[1]);
+    let x1 = (rect[0] + rect[2]).min(clip[0] + clip[2]);
+    let y1 = (rect[1] + rect[3]).min(clip[1] + clip[3]);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// One typed binary event drained from Blood's `EventOutbox`.
@@ -1126,26 +1339,38 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Bounding union of all overlay quads/runs (used to block host clicks beneath popups/modals).
+    /// Text of the focused single-line field, without an unfinished composition. `None` when no
+    /// field has focus or Blood does not report its text, as for multi-line editors.
     #[must_use]
-    pub fn overlay_bounds(&self) -> Option<[f32; 4]> {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for q in &self.quads {
-            if q.is_overlay() && q.rect[2] > 0.0 && q.rect[3] > 0.0 {
-                min_x = min_x.min(q.rect[0]);
-                min_y = min_y.min(q.rect[1]);
-                max_x = max_x.max(q.rect[0] + q.rect[2]);
-                max_y = max_y.max(q.rect[1] + q.rect[3]);
-            }
+    pub fn focused_text(&self) -> Option<&str> {
+        let hdr = &self.header;
+        if hdr.flags & FLAG_HAS_FOCUS_VALUE != 0 {
+            let start = hdr.focus_value_at as usize;
+            let end = start.checked_add(hdr.focus_value_len as usize)?;
+            return self.text.get(start..end);
         }
-        if min_x.is_finite() && max_x > min_x && max_y > min_y {
-            Some([min_x, min_y, max_x - min_x, max_y - min_y])
-        } else {
-            None
-        }
+        let is_field = |n: &&A11yNode| n.id == hdr.focus_id && n.kind() == A11yRole::TextField;
+        self.a11y
+            .iter()
+            .find(is_field)
+            .map(|n| n.value(&self.names))
+    }
+
+    /// Whether the point lies on a popup. It can lie outside the surface.
+    #[must_use]
+    pub fn popup_at(&self, x: f32, y: f32) -> bool {
+        let hit =
+            |[left, top, w, h]: [f32; 4]| x >= left && x < left + w && y >= top && y < top + h;
+        let mut quads = self.quads.iter().filter(|q| q.is_overlay());
+        let mut slots = self.slots.iter().filter(|s| s.is_overlay());
+        quads.any(|q| q.clipped_bounds(&self.clips).is_some_and(hit))
+            || slots.any(|s| s.clipped_bounds().is_some_and(hit))
+    }
+
+    /// Whether a press at the point, in the host's own content, closes an open popup.
+    #[must_use]
+    pub fn press_closes_popup(&self, x: f32, y: f32) -> bool {
+        self.header.has_popup() && !self.popup_at(x, y)
     }
 
     #[must_use]

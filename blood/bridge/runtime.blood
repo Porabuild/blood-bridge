@@ -24,6 +24,8 @@ pub struct EventItem {
 pub struct EventOutbox {
     pub items: Vec<EventItem> = []
     pub payload: Vec<u8> = []
+    /// Events refused because the outbox was full. Hosts see it in the header.
+    pub dropped: u32 = 0u32
 }
 
 pub fn EventOutbox.new() -> EventOutbox {
@@ -35,12 +37,14 @@ pub fn EventOutbox.clear(mut o: EventOutbox) {
     o.payload.clear()
 }
 
-pub const MAX_OUTBOX_ITEMS: u64 = 1024u64
-pub const MAX_OUTBOX_BYTES: u64 = 262144u64
+// Hosts drain after every call, so these only stop a runaway loop from exhausting memory.
+pub const MAX_OUTBOX_ITEMS: u64 = 65536u64
+pub const MAX_OUTBOX_BYTES: u64 = 67108864u64
 
 pub fn EventOutbox.push(mut o: EventOutbox, tag: u32, action_id: u32, data: [u8]) {
     let len = data.len()
     if o.items.len() >= MAX_OUTBOX_ITEMS || o.payload.len() + len > MAX_OUTBOX_BYTES {
+        o.dropped = o.dropped.saturating_add(1u32)
         return
     }
     let off = o.payload.len().to_u32()
@@ -120,6 +124,10 @@ pub fn EventOutbox.drain(mut o: EventOutbox, mut out_u32: [u32], mut out_payload
     drained.to_u32()
 }
 
+/// Size of a headless GPU window in points, and its scale in thousandths.
+@derive(Copy, Eq)
+priv struct GpuSize { w: u32, h: u32, scale: u32 }
+
 /// Generic host session wrapping `ui.web.Surface<Msg>`, optional headless GPU `ui.Window`,
 /// `HostVTable` state (wakeup, cursor, IME, clipboard, intrinsic bounds), and binary events.
 pub struct BridgeHost<Msg> {
@@ -138,18 +146,30 @@ pub struct BridgeHost<Msg> {
     pub gpu_bgra: Vec<u8> = []
     pub gpu_pixel_w: u32 = 0u32
     pub gpu_pixel_h: u32 = 0u32
-    pub gpu_req_w: u32 = 0u32
-    pub gpu_req_h: u32 = 0u32
-    pub gpu_req_scale: u32 = 0u32
+    /// What `gpu_win` was opened for.
+    priv gpu_size: Option<GpuSize> = .None
     pub gpu_dirty: bool = true
+    /// The event of the current step scrolled something.
+    priv scrolled: bool = false
+    /// The Tab key of the current step left the surface.
+    priv tab_out: bool = false
+    /// The accessibility tree of the last header, packed when `a11y_rev` changes.
+    priv a11y_nodes: Vec<ui.engine.A11yNode> = []
+    priv a11y_removed: Vec<u64> = []
+    priv a11y_names: Vec<u8> = []
+    priv a11y_rev: u64 = 0xffffffffffffffffu64
+    /// Content size of the frame in `gpu_bgra`.
+    priv gpu_content_w: f32 = 0.0
+    priv gpu_content_h: f32 = 0.0
+    /// What no headless GPU window could be opened for.
+    priv gpu_refused: Option<GpuSize> = .None
     pub pixel_seq: u32 = 0u32
     pub pending_resize: bool = false
-    pub last_surface_presented: u64 = 0u64
     pub last_rpc_reply: Vec<u8> = []
 }
 
 /// Open a new generic `BridgeHost<Msg>` in POD vector mode (zero OS window).
-/// Call `BridgeHost.set_render_tier` (or `open_with_gpu`) to attach a native headless GPU target.
+/// `BridgeHost.configure` switches to the headless GPU target.
 pub fn BridgeHost.open<Msg>(
     width: f32,
     height: f32,
@@ -182,12 +202,7 @@ pub fn BridgeHost.close_gpu<Msg>(mut host: BridgeHost<Msg>) needs { ui.WindowHos
     if old is .Some(sh) {
         sh.close()
     }
-    host.gpu_bgra.clear()
-    host.gpu_pixel_w = 0u32
-    host.gpu_pixel_h = 0u32
-    host.gpu_req_w = 0u32
-    host.gpu_req_h = 0u32
-    host.gpu_req_scale = 0u32
+    host.close_pod()
     host.gpu_dirty = true
 }
 
@@ -196,9 +211,7 @@ pub fn BridgeHost.close_pod<Msg>(mut host: BridgeHost<Msg>) {
     host.gpu_bgra.clear()
     host.gpu_pixel_w = 0u32
     host.gpu_pixel_h = 0u32
-    host.gpu_req_w = 0u32
-    host.gpu_req_h = 0u32
-    host.gpu_req_scale = 0u32
+    host.gpu_size = .None
 }
 
 priv fn ensure_gpu_window<Msg>(mut host: BridgeHost<Msg>) -> bool needs { ui.WindowHost } {
@@ -206,33 +219,37 @@ priv fn ensure_gpu_window<Msg>(mut host: BridgeHost<Msg>) -> bool needs { ui.Win
         host.close_gpu()
         return false
     }
-    let backing: ui.BackingScale = if host.scale >= 1.5 { .Retina2x } else { .Scale1x }
-    let target_scale: u32 = if host.scale >= 1.5 { 2u32 } else { 1u32 }
-    let req_w = std.num.max<u32>(1u32, (host.width + 0.5).to_u32())
-    let req_h = std.num.max<u32>(1u32, (host.height + 0.5).to_u32())
-    let need_reopen = true
-    if host.gpu_win is .Some(sh) {
-        if sh.is_open()
-            && host.gpu_req_w == req_w
-            && host.gpu_req_h == req_h
-            && host.gpu_req_scale == target_scale
-        {
-            need_reopen = false
-        }
+    // Headless targets have a 1x or 2x backing; the UI scale covers the rest, so a 1.25x or
+    // 1.5x display gets one rendered pixel per screen pixel.
+    let retina = host.scale * 1000.0 > ui.UI_SCALE_MAX_MILLI.to_f32()
+    let backing: ui.BackingScale = if retina { .Retina2x } else { .Scale1x }
+    let target_scale = (host.scale * 1000.0 + 0.5).to_u32()
+    let ui_milli = std.num.clamp<u64>(
+        if retina { target_scale.to_u64() / 2u64 } else { target_scale.to_u64() },
+        ui.UI_SCALE_MIN_MILLI,
+        ui.UI_SCALE_MAX_MILLI,
+    )
+    let size = GpuSize {
+        w: std.num.max<u32>(1u32, (host.width + 0.5).to_u32())
+        h: std.num.max<u32>(1u32, (host.height + 0.5).to_u32())
+        scale: target_scale
     }
-    if need_reopen {
+    let open = if host.gpu_win is .Some(sh) { sh.is_open() } else { false }
+    if !open || host.gpu_size != .Some(size) {
+        if host.gpu_refused == .Some(size) { return false }
         host.close_gpu()
         let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
-        let opened = ui.Window.open(req_w.to_f32(), req_h.to_f32(), "blood_bridge", theme, ui.SurfaceMode.Headless { scale: backing })
+        let opened = ui.Window.open(size.w.to_f32(), size.h.to_f32(), "blood_bridge", theme, ui.SurfaceMode.Headless { scale: backing })
         if !opened.is_open() {
+            // The host shows the vector planes instead. Try again when the size changes.
+            host.gpu_refused = .Some(size)
             return false
         }
+        if ui_milli != 1000u64 { let _ = opened.set_ui_scale(ui_milli) }
         let dim = opened.pixel_size()
         host.gpu_pixel_w = dim.w
         host.gpu_pixel_h = dim.h
-        host.gpu_req_w = req_w
-        host.gpu_req_h = req_h
-        host.gpu_req_scale = target_scale
+        host.gpu_size = .Some(size)
         let total_bytes = dim.w.to_u64() * dim.h.to_u64() * 4u64
         host.gpu_bgra = Vec.filled<u8>(total_bytes, 0u8)
         host.gpu_win = .Some(move opened)
@@ -545,6 +562,24 @@ priv fn measure_content_bounds<Msg>(s: ui.web.Surface<Msg>) -> (f32, f32) {
     (base_x, base_y)
 }
 
+/// The focused field's selection in UTF-8 bytes. Blood's web header leaves out one made by a
+/// click, a drag or an input method, so take it from where Blood keeps it.
+priv fn live_selection<Msg>(host: BridgeHost<Msg>, hdr: ui.web.FrameHeader) -> (u32, u32) {
+    let eph = host.surface.win.eph
+    for field in host.surface.win.slab.v.fields {
+        if field.id != eph.focus || field.read_only || !(field.kind is .SingleLine) { continue }
+        let most = field.value_len
+        if eph.selection is .Some(sel) && sel.field == field.id {
+            return (std.num.min<u32>(sel.anchor, most), std.num.min<u32>(sel.head, most))
+        }
+        if eph.caret is .Some(c) && c.field == field.id {
+            let at = std.num.min<u32>(c.at, most)
+            return (at, at)
+        }
+    }
+    (hdr.selection_anchor, hdr.selection_caret)
+}
+
 /// Build the 48-word `BridgeHeader` after a surface step or edit.
 priv fn build_header<Msg>(
     mut host: BridgeHost<Msg>,
@@ -591,11 +626,24 @@ priv fn build_header<Msg>(
     if host.dark {
         flags = flags | FLAG_DARK
     }
-    let (cw, ch) = measure_content_bounds(host.surface)
+    if host.scrolled {
+        flags = flags | FLAG_SCROLLED
+    }
+    if host.tab_out {
+        flags = flags | FLAG_TAB_OUT
+    }
+    if !hdr.quit && popup_backdrop(host) is .Some {
+        flags = flags | FLAG_POPUP
+    }
+    let (anchor, caret) = live_selection(host, hdr)
+    let (cw, ch) = if gpu_ready { (host.gpu_content_w, host.gpu_content_h) } else { measure_content_bounds(host.surface) }
     host.frame_seq += 1u32
     let fb = host.surface.shell.core.fb
     let text_len = if fb.text.len() > 0u64 { fb.text.len() } else { host.surface.win.slab.v.decl.bytes.len() }
-    let name_len = host.surface.win.a11y.curr.name_bytes().len()
+    if host.a11y_rev != host.surface.win.a11y.diffs {
+        host.a11y_rev = host.surface.win.a11y.diffs
+        let _ = host.surface.win.a11y.pack_full(mut host.a11y_nodes, mut host.a11y_removed, mut host.a11y_names)
+    }
     let out = BridgeHeader {
         flags
         quads: fb.quads.len().to_u32()
@@ -603,12 +651,13 @@ priv fn build_header<Msg>(
         strokes: fb.strokes.len().to_u32()
         runs: fb.runs.len().to_u32()
         clips: fb.clips.len().to_u32()
-        a11y: host.surface.controls.len().to_u32()
+        a11y: host.a11y_nodes.len().to_u32()
         slots: host.surface.surfaces.len().to_u32()
         text_bytes: text_len.to_u32()
-        name_bytes: name_len.to_u32()
+        name_bytes: host.a11y_names.len().to_u32()
         events: host.outbox.items.len().to_u32()
         event_bytes: host.outbox.payload.len().to_u32()
+        events_dropped: host.outbox.dropped
         glass_layers: fb.glass_layers.to_u32()
         glyph_layers: fb.glyph_layers.to_u32()
         pixel_w: if gpu_ready { host.gpu_pixel_w } else { 0u32 }
@@ -619,8 +668,8 @@ priv fn build_header<Msg>(
         cursor_kind: infer_cursor(host.surface, host.width, host.height)
         focus_id: hdr.focus
         focus_rev: hdr.focus_rev
-        selection_anchor: hdr.selection_anchor
-        selection_caret: hdr.selection_caret
+        selection_anchor: anchor
+        selection_caret: caret
         ime_x: finite_or_zero(ime.x)
         ime_y: finite_or_zero(ime.y)
         ime_w: finite_or_zero(ime.w)
@@ -1071,12 +1120,34 @@ priv fn relayout_pod<A, Msg: std.Clone + std.Storable>(
     reproject_surface(mut s)
 }
 
+/// Record and return the time of the next step. Blood's clock never runs backwards, whatever
+/// order the host's calls arrive in.
+priv fn BridgeHost.advance_to<Msg>(mut host: BridgeHost<Msg>, now_ns: u64) -> u64 {
+    host.last_now_ns = std.num.max(host.last_now_ns, now_ns)
+    host.last_now_ns
+}
+
+/// Report the frame `sh` drew instead of the fixed-width layout events were routed with, so
+/// slots, controls, and overlay bounds sit exactly where the pixels show them.
+priv fn adopt_gpu_frame<Msg>(mut s: ui.web.Surface<Msg>, sh: ui.Window) {
+    s.shell.core.fb.quads = sh.core.fb.quads.clone()
+    s.shell.core.fb.tris = sh.core.fb.tris.clone()
+    s.shell.core.fb.strokes = sh.core.fb.strokes.clone()
+    s.shell.core.fb.runs = sh.core.fb.runs.clone()
+    s.shell.core.fb.clips = sh.core.fb.clips.clone()
+    s.shell.core.fb.text = sh.core.fb.text.clone()
+    s.shell.core.fb.glass_layers = sh.core.fb.glass_layers
+    s.shell.core.fb.glyph_layers = sh.core.fb.glyph_layers
+    s.shell.core.ime_cursor = sh.core.ime_cursor
+    reproject_surface(mut s)
+}
+
 /// Step the POD surface (Tier 2 only; requires no `ui.WindowHost`).
 @inline
 pub fn BridgeHost.step_pod<A, Msg: std.Clone + std.Storable>(
     mut host: BridgeHost<Msg>,
     mut app: A,
-    now_ns: u64,
+    time_ns: u64,
     kind: u32,
     mods: u32,
     a: i32,
@@ -1084,26 +1155,8 @@ pub fn BridgeHost.step_pod<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
 ) -> BridgeHeader {
-    host.last_now_ns = now_ns
-    host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
-    let prev_pres = host.surface.shell.core.presented
-    let hdr = if kind == ui.engine.EV_RESIZE {
-        host.width = clamp_dim(a.to_f32() / 16.0, host.width)
-        host.height = clamp_dim(b.to_f32() / 16.0, host.height)
-        host.pending_resize = false
-        host.gpu_dirty = true
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
-    } else if host.pending_resize {
-        host.pending_resize = false
-        let rh = host.surface.step_with(
-            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
-            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw, on,
-        )
-        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on) }
-    } else {
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
-    }
-    if !hdr.quit && (host.surface.shell.core.presented != prev_pres || host.frame_seq == 0u32) {
+    let (hdr, presented) = deliver_event(mut host, mut app, time_ns, kind, mods, a, b, draw, on)
+    if !hdr.quit && (presented || host.frame_seq == 0u32) {
         relayout_pod(mut host.surface, app, draw)
     }
     build_header(mut host, hdr, false)
@@ -1122,71 +1175,13 @@ pub fn BridgeHost.step_gpu<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
 ) -> BridgeHeader needs { ui.WindowHost } {
-    host.last_now_ns = now_ns
-    host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
-    let prev_pres = host.surface.shell.core.presented
-    let hdr = if kind == ui.engine.EV_RESIZE {
-        host.width = clamp_dim(a.to_f32() / 16.0, host.width)
-        host.height = clamp_dim(b.to_f32() / 16.0, host.height)
-        host.pending_resize = false
-        host.gpu_dirty = true
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
-    } else if host.pending_resize {
-        host.pending_resize = false
-        let rh = host.surface.step_with(
-            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
-            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw, on,
-        )
-        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on) }
-    } else {
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw, on)
+    let st = begin_gpu_step(mut host, mut app, now_ns, kind, mods, a, b, draw, on)
+    if st.redraw {
+        draw_gpu_frame(mut host, app, draw)
+        store_gpu_content(mut host)
     }
-    if host.surface.win.clipboard_dirty {
-        host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
-        host.surface.win.clipboard_dirty = false
-    }
-    let gpu_ready = false
-    if host.tier == TIER_GPU_PIXELS && !hdr.quit {
-        if ensure_gpu_window(mut host) {
-            let changed = host.gpu_dirty || host.surface.shell.core.presented != prev_pres || kind != 0u32
-            if changed {
-                let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
-                if taken is .Some(sh) {
-                    let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
-                    if (sh.core.theme is .Dark) != host.dark {
-                        if !sh.set_theme(theme) {
-                            sh.core.theme = theme
-                        }
-                    }
-                    host.surface.win.invalidate()
-                    let fk = host.surface.win.step_host_with(app, mut sh, draw)
-                    let active = !(fk is .Idle)
-                    if active || host.gpu_dirty {
-                        let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
-                        let count = host.gpu_bgra.len()
-                        if count > 0u64 {
-                            let buf = host.gpu_bgra.items.slice_mut(0u64, count)
-                            let n = sh.read_pixels(mut buf)
-                            if n == count {
-                                host.gpu_dirty = false
-                                host.pixel_seq += 1u32
-                            }
-                        }
-                    }
-                    host.gpu_win = .Some(move sh)
-                }
-            }
-            gpu_ready = !host.gpu_dirty && host.gpu_bgra.len() > 0u64
-        }
-    } else {
-        if host.gpu_win.is_some() {
-            host.close_gpu()
-        }
-        if !hdr.quit && (host.surface.shell.core.presented != prev_pres || host.frame_seq == 0u32) {
-            relayout_pod(mut host.surface, app, draw)
-        }
-    }
-    build_header(mut host, hdr, gpu_ready)
+    if st.relayout { relayout_pod(mut host.surface, app, draw) }
+    finish_gpu_step(mut host, st)
 }
 
 /// Step the surface with distinct POD/measure (`draw_pod`) and Tier 1 GPU (`draw_gpu`)
@@ -1205,71 +1200,304 @@ pub fn BridgeHost.step_gpu_split<A, Msg: std.Clone + std.Storable>(
     draw_gpu: |A, mut ui.View<Msg>| -> () from { draw_gpu },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
 ) -> BridgeHeader needs { ui.WindowHost } {
-    host.last_now_ns = now_ns
+    let st = begin_gpu_step(mut host, mut app, now_ns, kind, mods, a, b, draw_pod, on)
+    if st.redraw {
+        // `draw_gpu` may paint a canvas over the whole viewport, so the size comes from `draw_pod`.
+        layout_with_gpu_text(mut host, app, draw_pod)
+        store_gpu_content(mut host)
+        draw_gpu_frame(mut host, app, draw_gpu)
+    }
+    if st.relayout { relayout_pod(mut host.surface, app, draw_pod) }
+    finish_gpu_step(mut host, st)
+}
+
+/// Where all scroll views together come to rest. One wheel event moves one of them, or none.
+priv fn scroll_total<Msg>(host: BridgeHost<Msg>) -> f32 {
+    let sum = 0.0f32
+    for s in host.surface.win.eph.scroll { sum += s.y.seg.target }
+    sum
+}
+
+/// An event as `Surface.step_with` takes it.
+@derive(Copy)
+priv struct WireEvent {
+    kind: u32 = 0u32
+    mods: u32 = 0u32
+    a: i32 = 0
+    b: i32 = 0
+}
+
+/// Takes focus from whatever has it.
+priv const NO_FOCUS: WireEvent = WireEvent { kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_FOCUS }
+
+priv fn a11y_event(action: u32, id: ui.Id) -> WireEvent {
+    WireEvent {
+        kind: ui.engine.EV_A11Y_ACTION
+        mods: action
+        a: (id.bits & 0xffffffffu64).to_u32().to_i32()
+        b: (id.bits >> 32u64).to_u32().to_i32()
+    }
+}
+
+/// What an event means for the way the Tab key goes through the surface and the host.
+@derive(Copy)
+priv enum TabPlan {
+    /// Nothing: Blood handles the event alone.
+    Stay
+    /// Tab at the last control. Blood would start over; the host moves on instead.
+    Leave
+    /// The same, unless the focused control has its own use for the key.
+    Ask
+    /// Tab brought focus from the host.
+    Enter
+}
+
+priv fn tab_plan<Msg>(host: BridgeHost<Msg>, kind: u32, mods: u32, a: i32) -> TabPlan {
+    let enter = kind == ui.engine.EV_FOCUS && (a == FOCUS_FIRST || a == FOCUS_LAST)
+    if !enter && !(kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_TAB) { return .Stay }
+    let held = ui.engine.mac_mods(if enter { 0u32 } else { mods })
+    let shift = if enter { a == FOCUS_LAST } else { held.shift }
+    // With Command, Control, or Option it is a shortcut, and so it is if the app says so.
+    if held.cmd || held.ctrl || held.opt { return .Stay }
+    if ui.bound_key_slot(host.surface.win, .Tab, ui.Mods { shift }) is .Some { return .Stay }
+    if enter { return .Enter }
+    // Focus stays in what covers everything else, such as a dialog.
+    if has_full_backdrop(host) { return .Stay }
+    let w = host.surface.win
+    let next = ui.tab_focus(w, shift)
+    if !next.is_none() && (w.eph.focus.is_none() || !comes_first(host, next, w.eph.focus, shift)) { return .Stay }
+    if w.control(w.eph.focus) is .Some(p) && ui.engine.is_member_input_handler(w.members, p.target.owner) {
+        return .Ask
+    }
+    .Leave
+}
+
+/// Whether Tab, or Shift+Tab, passes `a` before `b`. Also true if they are the same.
+priv fn comes_first<Msg>(host: BridgeHost<Msg>, a: ui.Id, b: ui.Id, reverse: bool) -> bool {
+    let first = ui.Id.none()
+    for t in host.surface.win.routing.displayed.tabs {
+        let id = ui.Id { bits: t.owner.key }
+        if id != a && id != b { continue }
+        if a == b { return true }
+        if !first.is_none() { return (first == a) != reverse }
+        first = id
+    }
+    false
+}
+
+/// The node after the last one that is both declared and shown.
+priv fn shown_end<Msg>(w: ui.Scene<Msg>) -> u64 {
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    if !decl.has_overlay { return 0u64 }
+    let n = std.num.min<u64>(decl.len(), shown.exiting_from.to_u64())
+    std.num.min<u64>(n, std.num.min<u64>(shown.alpha.len(), std.num.min<u64>(shown.id.len(), shown.presented.len())))
+}
+
+/// Whether something lies over the whole surface and takes all input.
+priv fn has_full_backdrop<Msg>(host: BridgeHost<Msg>) -> bool {
+    let w = host.surface.win
+    for k in 0u64..shown_end(w) {
+        if ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, k) is .Some(r)
+            && r.x <= 0.5 && r.y <= 0.5 && r.x + r.w >= host.width - 0.5 && r.y + r.h >= host.height - 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+/// The part of the front popup that closes it when pressed: what lies behind its panel and is as
+/// large as all of it. Dialogs have one too, but a press in the host is not an answer to them.
+priv fn popup_backdrop<Msg>(host: BridgeHost<Msg>) -> Option<ui.Id> {
+    let w = host.surface.win
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let n = shown_end(w)
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let .Some(cover) = ui.engine.modal_backdrop_cover(decl, shown, k) else { continue }
+        let end = std.num.min<u64>(decl.end[k].to_u64(), n)
+        for i in k..end {
+            if w.a11y.node(decl.id[i]) is .Some(node) && node.role is .Dialog { return .None }
+        }
+        for i in k..std.num.min<u64>(k + 2u64, end) {
+            // A backdrop has the panel after it. A child with nothing after it is the panel's content.
+            if i > k && decl.end[i].to_u64() >= end { continue }
+            let r = shown.presented[i]
+            let whole = r.x <= cover.x && r.y <= cover.y
+                && r.x + r.w >= cover.x + cover.w && r.y + r.h >= cover.y + cover.h
+            if whole && decl.msg[i] is .Some && w.control(decl.id[i]) is .Some { return .Some(decl.id[i]) }
+        }
+    }
+    .None
+}
+
+/// Deliver one event to the surface. Returns its header, and whether it drew a new frame.
+@inline
+priv fn deliver_event<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    time_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> (ui.web.FrameHeader, bool) {
+    let now_ns = host.advance_to(time_ns)
     host.surface.shell.core.theme = if host.dark { .Dark } else { .Light }
     let prev_pres = host.surface.shell.core.presented
-    let hdr = if kind == ui.engine.EV_RESIZE {
+    let resize = kind == ui.engine.EV_RESIZE
+    if resize {
         host.width = clamp_dim(a.to_f32() / 16.0, host.width)
         host.height = clamp_dim(b.to_f32() / 16.0, host.height)
-        host.pending_resize = false
         host.gpu_dirty = true
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on)
-    } else if host.pending_resize {
-        host.pending_resize = false
-        let rh = host.surface.step_with(
-            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
-            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw_pod, on,
-        )
-        if kind == 0u32 { rh } else { host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on) }
-    } else {
-        host.surface.step_with(mut app, now_ns, kind, mods, a, b, draw_pod, on)
     }
+    // The surface gets the size the host kept, not one it refused.
+    let sized: Option<ui.web.FrameHeader> = if resize || host.pending_resize {
+        host.pending_resize = false
+        .Some(host.surface.step_with(
+            mut app, now_ns, ui.engine.EV_RESIZE, 0u32,
+            (host.width * 16.0).to_i32(), (host.height * 16.0).to_i32(), draw, on,
+        ))
+    } else {
+        .None
+    }
+    let scroll_before = scroll_total(host)
+    let tab = tab_plan(host, kind, mods, a)
+    host.tab_out = tab is .Leave
+    let ev = if tab is .Leave {
+        NO_FOCUS
+    } else if kind == EV_PRESS_OUTSIDE {
+        match popup_backdrop(host) {
+            .Some(id) => a11y_event(ui.engine.A11Y_ACT_PRESS, id)
+            .None => WireEvent {}
+        }
+    } else {
+        WireEvent { kind, mods, a, b }
+    }
+    // Without other controls to go to, Blood takes focus away unless the control uses the key.
+    let tabs: Vec<ui.authority.Target> = []
+    if tab is .Ask { tabs = std.mem.replace(mut host.surface.win.routing.displayed.tabs, []) }
+    let hdr = if sized is .Some(h) && (resize || ev.kind == 0u32) {
+        h
+    } else {
+        host.surface.step_with(mut app, now_ns, ev.kind, ev.mods, ev.a, ev.b, draw, on)
+    }
+    if tab is .Ask {
+        host.tab_out = host.surface.win.eph.focus.is_none()
+        if host.surface.win.routing.displayed.tabs.is_empty() { host.surface.win.routing.displayed.tabs = move tabs }
+    }
+    if tab is .Enter {
+        let shift = if a == FOCUS_LAST { 2u32 } else { 0u32 }
+        let _ = host.surface.step_with(mut app, now_ns, NO_FOCUS.kind, NO_FOCUS.mods, 0, 0, draw, on)
+        hdr = host.surface.step_with(mut app, now_ns, ui.engine.EV_KEY, shift, ui.engine.HOST_KEY_TAB, 0, draw, on)
+    }
+    host.scrolled = kind == ui.engine.EV_SCROLL && scroll_total(host) != scroll_before
+    (hdr, host.surface.shell.core.presented != prev_pres)
+}
+
+/// What is left to do after `begin_gpu_step`.
+priv struct GpuStep {
+    hdr: ui.web.FrameHeader
+    has_gpu: bool
+    /// The GPU frame is out of date.
+    redraw: bool
+    /// There is no GPU frame, and the plain planes are out of date.
+    relayout: bool
+}
+
+/// Deliver the event, then open or close the GPU window as the tier asks.
+@inline
+priv fn begin_gpu_step<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    mut app: A,
+    time_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
+) -> GpuStep needs { ui.WindowHost } {
+    let (hdr, presented) = deliver_event(mut host, mut app, time_ns, kind, mods, a, b, draw, on)
     if host.surface.win.clipboard_dirty {
         host.pending_clipboard = .Some(host.surface.win.clipboard.clone())
         host.surface.win.clipboard_dirty = false
     }
-    let gpu_ready = false
-    if host.tier == TIER_GPU_PIXELS && !hdr.quit {
-        if ensure_gpu_window(mut host) {
-            let changed = host.gpu_dirty || host.surface.shell.core.presented != prev_pres || kind != 0u32
-            if changed {
-                let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
-                if taken is .Some(sh) {
-                    let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
-                    if (sh.core.theme is .Dark) != host.dark {
-                        if !sh.set_theme(theme) {
-                            sh.core.theme = theme
-                        }
-                    }
-                    host.surface.win.invalidate()
-                    let fk = host.surface.win.step_host_with(app, mut sh, draw_gpu)
-                    let active = !(fk is .Idle)
-                    if active || host.gpu_dirty {
-                        let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
-                        let count = host.gpu_bgra.len()
-                        if count > 0u64 {
-                            let buf = host.gpu_bgra.items.slice_mut(0u64, count)
-                            let n = sh.read_pixels(mut buf)
-                            if n == count {
-                                host.gpu_dirty = false
-                                host.pixel_seq += 1u32
-                            }
-                        }
-                    }
-                    host.gpu_win = .Some(move sh)
+    let has_gpu = host.tier == TIER_GPU_PIXELS && !hdr.quit && ensure_gpu_window(mut host)
+    let lost_gpu = !has_gpu && host.gpu_win.is_some()
+    if lost_gpu { host.close_gpu() }
+    GpuStep {
+        hdr
+        has_gpu
+        redraw: has_gpu && (host.gpu_dirty || presented || kind != 0u32)
+        relayout: !has_gpu && !hdr.quit && (presented || lost_gpu || host.frame_seq == 0u32)
+    }
+}
+
+/// Draw `draw` with the GPU window, read its pixels, and take over its layout.
+@inline
+priv fn draw_gpu_frame<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) needs { ui.WindowHost } {
+    let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
+    if taken is .Some(sh) {
+        let theme: ui.tokens.Theme = if host.dark { .Dark } else { .Light }
+        if (sh.core.theme is .Dark) != host.dark {
+            if !sh.set_theme(theme) {
+                sh.core.theme = theme
+            }
+        }
+        host.surface.win.invalidate()
+        let fk = host.surface.win.step_host_with(app, mut sh, draw)
+        let active = !(fk is .Idle)
+        if active || host.gpu_dirty {
+            let _ = sh.present_offscreen(mut host.surface.win, fk, host.surface.win.wants_frame())
+            let count = host.gpu_bgra.len()
+            if count > 0u64 {
+                let buf = host.gpu_bgra.items.slice_mut(0u64, count)
+                let n = sh.read_pixels(mut buf)
+                if n == count {
+                    host.gpu_dirty = false
+                    host.pixel_seq += 1u32
                 }
             }
-            gpu_ready = !host.gpu_dirty && host.gpu_bgra.len() > 0u64
         }
-    } else {
-        if host.gpu_win.is_some() {
-            host.close_gpu()
-        }
-        if !hdr.quit && (host.surface.shell.core.presented != prev_pres || host.frame_seq == 0u32) {
-            relayout_pod(mut host.surface, app, draw_pod)
-        }
+        adopt_gpu_frame(mut host.surface, sh)
+        host.gpu_win = .Some(move sh)
     }
-    build_header(mut host, hdr, gpu_ready)
+}
+
+/// Lay out `draw` with the GPU window's fonts, without drawing it.
+@inline
+priv fn layout_with_gpu_text<A, Msg: std.Clone + std.Storable>(
+    mut host: BridgeHost<Msg>,
+    app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) needs { ui.WindowHost } {
+    let taken = std.mem.replace(mut host.gpu_win, Option<ui.Window>.None)
+    if taken is .Some(sh) {
+        host.surface.win.invalidate()
+        let _ = host.surface.win.step_host_with(app, mut sh, draw)
+        adopt_gpu_frame(mut host.surface, sh)
+        host.gpu_win = .Some(move sh)
+    }
+}
+
+priv fn store_gpu_content<Msg>(mut host: BridgeHost<Msg>) {
+    let (w, h) = measure_content_bounds(host.surface)
+    host.gpu_content_w = w
+    host.gpu_content_h = h
+}
+
+@inline
+priv fn finish_gpu_step<Msg: std.Clone + std.Storable>(mut host: BridgeHost<Msg>, st: GpuStep) -> BridgeHeader {
+    build_header(mut host, st.hdr, st.has_gpu && !host.gpu_dirty && host.gpu_bgra.len() > 0u64)
 }
 
 /// Route a committed text edit (`EDIT_SELECT..EDIT_COMMIT`) through Blood's `Surface.edit_with`.
@@ -1288,9 +1516,7 @@ pub fn BridgeHost.edit<A, Msg: std.Clone + std.Storable>(
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { host, on },
 ) -> bool {
     let ok = host.surface.edit_with(mut app, id, time_ns, basis, command, anchor, caret, data, draw, on)
-    if ok {
-        host.gpu_dirty = true
-    }
+    if ok { host.invalidate() }
     ok
 }
 
@@ -1641,11 +1867,12 @@ pub fn BridgeHost.read_clips<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32]) -> 
         let c = clips[i]
         let rect = std.simd.f32x4.to_array(c.rect)
         let radii = std.simd.f32x4.to_array(c.radii)
+        let clip = sanitize_clip(rect[0u64], rect[1u64], rect[2u64], rect[3u64])
         let o = i * CLIP_STRIDE_F32
-        out_f32[o + 0u64] = finite_or_zero(rect[0u64])
-        out_f32[o + 1u64] = finite_or_zero(rect[1u64])
-        out_f32[o + 2u64] = finite_or_zero(rect[2u64])
-        out_f32[o + 3u64] = finite_or_zero(rect[3u64])
+        out_f32[o + 0u64] = clip[0u64]
+        out_f32[o + 1u64] = clip[1u64]
+        out_f32[o + 2u64] = clip[2u64]
+        out_f32[o + 3u64] = clip[3u64]
         out_f32[o + 4u64] = finite_or_zero(radii[0u64])
         out_f32[o + 5u64] = finite_or_zero(radii[1u64])
         out_f32[o + 6u64] = finite_or_zero(radii[2u64])
@@ -1697,28 +1924,58 @@ pub fn BridgeHost.read_text<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
 }
 
 pub fn BridgeHost.read_names<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
-    let len = out.len()
-    host.surface.copy_names(mut out[0u64..len])
+    let n = host.a11y_names.len()
+    if out.len() < n { return 0u32 }
+    for i in 0u64..n { out[i] = host.a11y_names[i] }
+    n.to_u32()
 }
 
+/// Everything a screen reader should see: controls, text, headings, lists, and dialogs, each
+/// after its parent. Rectangles are relative to the surface, not to the parent as in Blood.
 pub fn BridgeHost.read_a11y<Msg>(host: BridgeHost<Msg>, mut out_f32: [f32], mut out_u32: [u32]) -> u32 {
-    let nodes = host.surface.controls
+    let nodes = host.a11y_nodes
+    let controls: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..host.surface.controls.len() { let _ = controls.insert(host.surface.controls[i].id, i) }
     let max_n = std.num.min(out_f32.len() / A11Y_STRIDE_F32, out_u32.len() / A11Y_STRIDE_U32)
     let n = std.num.min(nodes.len(), max_n)
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let origins: Vec<(f32, f32)> = Vec.with_capacity<(f32, f32)>(n)
     for i in 0..n {
         let a = nodes[i]
+        let above = index.get(a.parent) ?? n
+        let origin: (f32, f32) = (0.0, 0.0)
+        if above < n { origin = origins[above] }
+        let (ox, oy) = origin
+        let (x, y) = (finite_or_zero(ox + a.x), finite_or_zero(oy + a.y))
+        origins.push((x, y))
+        let _ = index.insert(a.id, i)
+        let flags = a.flags.to_u32()
+        let rect = (x, y, a.w, a.h)
+        // The area that takes a click may be larger than what is visible.
+        let control = controls.get(a.id) ?? host.surface.controls.len()
+        if control < host.surface.controls.len() {
+            let c = host.surface.controls[control]
+            rect = (c.x, c.y, c.w, c.h)
+            flags = flags | A11Y_CLICKABLE | (c.flags & ui.web.CTRL_OVERLAY).to_u32()
+        }
         let fo = i * A11Y_STRIDE_F32
-        out_f32[fo + 0u64] = finite_or_zero(a.x)
-        out_f32[fo + 1u64] = finite_or_zero(a.y)
-        out_f32[fo + 2u64] = finite_or_zero(a.w)
-        out_f32[fo + 3u64] = finite_or_zero(a.h)
+        out_f32[fo + 0u64] = finite_or_zero(rect.0)
+        out_f32[fo + 1u64] = finite_or_zero(rect.1)
+        out_f32[fo + 2u64] = finite_or_zero(rect.2)
+        out_f32[fo + 3u64] = finite_or_zero(rect.3)
         let uo = i * A11Y_STRIDE_U32
         out_u32[uo + 0u64] = a.label_at
         out_u32[uo + 1u64] = a.label_len
         out_u32[uo + 2u64] = a.value_at
         out_u32[uo + 3u64] = a.value_len
         out_u32[uo + 4u64] = a.role.to_u32()
-        out_u32[uo + 5u64] = a.flags.to_u32()
+        out_u32[uo + 5u64] = flags
+        out_u32[uo + 6u64] = (a.id & 0xffffffffu64).to_u32()
+        out_u32[uo + 7u64] = (a.id >> 32u64).to_u32()
+        out_u32[uo + 8u64] = (a.parent & 0xffffffffu64).to_u32()
+        out_u32[uo + 9u64] = (a.parent >> 32u64).to_u32()
+        out_u32[uo + 10u64] = a.pos_in_set
+        out_u32[uo + 11u64] = a.set_size
     }
     n.to_u32()
 }
@@ -1775,8 +2032,10 @@ pub fn BridgeHost.copy_pixels<Msg>(host: BridgeHost<Msg>, format: u32, mut out: 
 /// What a custom RPC hook did with an operation.
 @derive(Copy)
 pub enum RpcOutcome {
-    /// Not an operation this module knows; the host gets an empty reply.
+    /// Not an operation this module knows.
     Unhandled
+    /// A known operation whose request bytes do not decode. The model must be unchanged.
+    BadRequest
     /// Answered without changing the model, so nothing is redrawn.
     ReadOnly
     /// The model changed; the module redraws before it replies.
@@ -1787,6 +2046,7 @@ pub enum RpcOutcome {
 pub fn BridgeHost.write_current_header<Msg>(mut host: BridgeHost<Msg>, mut hdr_out: [u32]) -> u32 {
     host.last_header.events = host.outbox.items.len().to_u32()
     host.last_header.event_bytes = host.outbox.payload.len().to_u32()
+    host.last_header.events_dropped = host.outbox.dropped
     if host.pending_clipboard.is_none() && !host.surface.win.clipboard_dirty {
         host.last_header.flags = host.last_header.flags & (0xffffffffu32 ^ FLAG_CLIPBOARD_DIRTY)
     }
@@ -1802,11 +2062,40 @@ pub fn write_reply(reply: [u8], mut out: [u8]) -> u32 {
     n.to_u32()
 }
 
-/// Copy the most recent RPC reply buffer into `out`.
-pub fn BridgeHost.copy_rpc_reply<Msg>(host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
-    let n = std.num.min(host.last_rpc_reply.len(), out.len())
-    for i in 0..n {
-        out[i] = host.last_rpc_reply[i]
+/// Answer an RPC: copy `reply` into `out` like `write_reply`, or keep it for `read_reply` when
+/// it does not fit. The operation has already run, so the host must not have to repeat it.
+pub fn BridgeHost.finish_rpc<Msg>(mut host: BridgeHost<Msg>, reply: [u8], mut out: [u8]) -> u32 {
+    host.last_rpc_reply.clear()
+    if reply.len() > out.len() {
+        for b in reply { host.last_rpc_reply.push(b) }
     }
-    n.to_u32()
+    write_reply(reply, mut out)
+}
+
+/// Copy the reply that did not fit the last RPC's buffer, and forget it. Returns the exact
+/// required byte length; a buffer shorter than that is left alone and the reply is kept.
+pub fn BridgeHost.read_reply<Msg>(mut host: BridgeHost<Msg>, mut out: [u8]) -> u32 {
+    let n = write_reply(host.last_rpc_reply.view_of(), mut out)
+    if n.to_u64() <= out.len() { host.last_rpc_reply = [] }
+    n
+}
+
+/// Reply of a background operation, waiting on the thread that ran it.
+priv struct BackgroundReply {
+    bytes: Vec<u8>
+}
+
+/// Hand the reply encoded in `w` to the host. Returns the handle `take_background_reply` needs.
+pub fn keep_background_reply(w: BinWriter) -> u64 {
+    std.hot.box_new<BackgroundReply>(BackgroundReply { bytes: w.bytes.clone() })
+}
+
+/// Copy a background reply into `out` and free it. Returns the exact required byte length; a
+/// buffer shorter than that is left alone and the reply is kept.
+pub fn take_background_reply(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<BackgroundReply>(handle) else { return RPC_NO_SESSION }
+    let n = write_reply(r.bytes.view_of(), mut out)
+    std.hot.box_put<BackgroundReply>(handle, move r)
+    if n.to_u64() <= out.len() { let _ = std.hot.try_box_drop<BackgroundReply>(handle) }
+    n
 }

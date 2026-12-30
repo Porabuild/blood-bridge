@@ -2,6 +2,9 @@
 /// Generated binary bridge protocol for `counter_demo`.
 namespace counter_demo
 
+/// Identifies this wire format. Hosts refuse a module whose fingerprint differs from theirs.
+pub const SCHEMA_FINGERPRINT: u64 = 0xc90f28362db440d5u64
+
 // Mode A RPC operation tags.
 /// Add delta to the counter and return the updated state.
 pub const RPC_INCREMENT: u32 = 1u32
@@ -101,10 +104,7 @@ pub fn decode_increment_reply(data: [u8]) -> Option<IncrementReply> {
 pub fn write_increment_reply(reply: IncrementReply, mut out: [u8]) -> u32 {
     let w = blood_bridge.BinWriter.new()
     reply.encode(mut w)
-    let n = w.bytes.len()
-    if n > out.len() { return n.to_u32() }
-    for i in 0..n { out[i] = w.bytes[i] }
-    n.to_u32()
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
 }
 
 /// Request payload for RPC `SetLabel`.
@@ -168,10 +168,7 @@ pub fn decode_set_label_reply(data: [u8]) -> Option<SetLabelReply> {
 pub fn write_set_label_reply(reply: SetLabelReply, mut out: [u8]) -> u32 {
     let w = blood_bridge.BinWriter.new()
     reply.encode(mut w)
-    let n = w.bytes.len()
-    if n > out.len() { return n.to_u32() }
-    for i in 0..n { out[i] = w.bytes[i] }
-    n.to_u32()
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
 }
 
 /// Request payload for RPC `QueryState`.
@@ -233,10 +230,7 @@ pub fn decode_query_state_reply(data: [u8]) -> Option<QueryStateReply> {
 pub fn write_query_state_reply(reply: QueryStateReply, mut out: [u8]) -> u32 {
     let w = blood_bridge.BinWriter.new()
     reply.encode(mut w)
-    let n = w.bytes.len()
-    if n > out.len() { return n.to_u32() }
-    for i in 0..n { out[i] = w.bytes[i] }
-    n.to_u32()
+    blood_bridge.write_reply(w.bytes.view_of(), mut out)
 }
 
 /// Emitted whenever the counter value or status label changes.

@@ -38,6 +38,20 @@
           "tag": 2
         }
       ]
+    },
+    {
+      "name": "Side",
+      "doc": "Variants may have any case.",
+      "variants": [
+        {
+          "name": "left",
+          "tag": 0
+        },
+        {
+          "name": "right",
+          "tag": 1
+        }
+      ]
     }
   ],
   "records": [
@@ -150,7 +164,69 @@
         {
           "name": "text",
           "type": "str",
-          "default": "tab\t \"q\" \\ é🌸"
+          "default": "tab\t \"q\" \\ é🌸 $5 ${x} \u0001"
+        }
+      ]
+    },
+    {
+      "name": "AwkwardNames",
+      "doc": "Field names that generated code could use for itself.",
+      "fields": [
+        {
+          "name": "r",
+          "type": "vec<str>"
+        },
+        {
+          "name": "w",
+          "type": "str"
+        },
+        {
+          "name": "data",
+          "type": "option<u32>"
+        },
+        {
+          "name": "out",
+          "type": "vec<str>"
+        },
+        {
+          "name": "bin_r",
+          "type": "str"
+        },
+        {
+          "name": "bin_w",
+          "type": "option<u32>"
+        },
+        {
+          "name": "args",
+          "type": "vec<str>"
+        },
+        {
+          "name": "len",
+          "type": "str"
+        },
+        {
+          "name": "value",
+          "type": "option<u32>"
+        },
+        {
+          "name": "item",
+          "type": "vec<str>"
+        },
+        {
+          "name": "bytes",
+          "type": "str"
+        },
+        {
+          "name": "tree",
+          "type": "option<u32>"
+        },
+        {
+          "name": "reader",
+          "type": "vec<str>"
+        },
+        {
+          "name": "writer",
+          "type": "str"
         }
       ]
     }
@@ -185,6 +261,25 @@
         {
           "name": "scores",
           "type": "vec<f64>"
+        }
+      ]
+    },
+    {
+      "name": "LoadRows",
+      "background": true,
+      "op": 3,
+      "doc": "Build rows off the UI thread.",
+      "request": [
+        {
+          "name": "count",
+          "type": "u32",
+          "default": 0
+        }
+      ],
+      "reply": [
+        {
+          "name": "rows",
+          "type": "vec<str>"
         }
       ]
     },

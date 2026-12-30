@@ -17,19 +17,23 @@
 pub mod abi;
 pub mod codec;
 pub mod dylib;
+#[cfg(target_os = "macos")]
+mod objc;
+pub mod reload;
 pub mod session;
 pub mod tree;
 
 pub use abi::{
-    A11yNode, BRIDGE_ABI_VERSION, BloodInput, BridgeEvent, BridgeHeader, ClipRect, CursorKind,
-    EditOp, Frame, HEADER_WORDS, HostEventKind, HostVTable, ImeState, NativeSlotRect, PixelFormat,
-    PixelFrame, Quad, RenderTier, Stroke, TextRun, Tri, Wakeup, keys,
+    A11yAction, A11yNode, A11yRole, BRIDGE_ABI_VERSION, BloodInput, BridgeEvent, BridgeHeader,
+    ClipRect, CursorKind, EditOp, Frame, HEADER_WORDS, HostEventKind, HostVTable, ImeState,
+    NativeSlotRect, PixelFormat, PixelFrame, Quad, RenderTier, Stroke, TextRun, Tri, Wakeup, keys,
     linear_premul_to_rune_srgb_blend, linear_premul_to_srgb_blend, linear_to_srgb_channel,
     srgb_to_linear_channel, unpremul_linear, unpremul_srgb,
 };
 pub use codec::{BinReader, BinWriter};
-pub use dylib::{BridgeError, DynamicBridgeLibrary, DynamicTransport};
-pub use session::{BridgeSession, BridgeTransport, MockTransport};
+pub use dylib::{BridgeError, DynamicBridgeLibrary, DynamicTransport, check_schema};
+pub use reload::HotReload;
+pub use session::{BackgroundCall, BridgeSession, BridgeTransport, MockTransport};
 pub use tree::{
     BWT1_MAGIC, BWT1_VERSION, ContainerProps, DecodedTree, DecodedTreeNode, KIND_NATIVE_SLOT,
     KIND_ROW, KIND_SCROLL, KIND_STACK, MAX_TREE_NODES, NativeSlotProps, NodeId, OP_COMMIT_TREE,

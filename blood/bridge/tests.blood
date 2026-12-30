@@ -76,6 +76,7 @@ priv fn draw_demo(app: DemoApp, mut v: ui.View<DemoMsg>) {
     v.col("root", ui.Box { w: .Fixed(320.0), h: .Fixed(120.0), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
         v.button("tap", "Clicks: ${app.clicks}", DemoMsg.Tap)
         v.surface("slot", 7u32, .Fixed(120.0), .Fixed(40.0))
+        v.text("note", "Plain note", ui.StyleId.none())
     }
 }
 
@@ -103,10 +104,24 @@ test "BridgeHost steps generic Blood app, exports POD planes, NativeSlots, curso
 
     // Read a11y button bounds, hover it to verify CURSOR_POINTER, then click it.
     let af = [0.0f32; 16]
-    let au = [0u32; 24]
-    assert host.read_a11y(mut af, mut au) >= 1u32
-    let cx = ((af[0u64] + af[2u64] * 0.5) * 16.0).to_i32()
-    let cy = ((af[1u64] + af[3u64] * 0.5) * 16.0).to_i32()
+    let au = [0u32; 48]
+    assert hdr.a11y == 4u32
+    assert host.read_a11y(mut af, mut au) == 4u32
+    // `crates/blood-bridge` has its own copy of these bits.
+    assert ui.CHECKED == 1u8 && ui.EXPANDED == 2u8 && ui.SELECTED == 4u8
+    assert ui.DISABLED == 8u8 && ui.SELECTABLE == 16u8 && ui.READ_ONLY == 32u8
+    // The root group, the button, the slot, and the text below it.
+    let (button, note) = (A11Y_STRIDE_U32, 3u64 * A11Y_STRIDE_U32)
+    assert au[4u64] == ui.engine.Role.Group.raw().to_u32()
+    assert au[button + 4u64] == ui.engine.Role.Button.raw().to_u32() && (au[button + 5u64] & A11Y_CLICKABLE) != 0u32
+    assert au[note + 4u64] == ui.engine.Role.Label.raw().to_u32() && (au[note + 5u64] & A11Y_CLICKABLE) == 0u32
+    assert af[12u64] >= 12.0 && af[13u64] > af[5u64] + af[7u64] + 40.0
+    let names = [0u8; 256]
+    assert host.read_names(mut names) == hdr.name_bytes
+    let label = names[au[note].to_u64()..(au[note] + au[note + 1u64]).to_u64()]
+    assert std.text.from_utf8_slice(label)? == "Plain note"
+    let cx = ((af[4u64] + af[6u64] * 0.5) * 16.0).to_i32()
+    let cy = ((af[5u64] + af[7u64] * 0.5) * 16.0).to_i32()
 
     let hdr_hover = host.step_pod(mut app, 2000000u64, ui.engine.EV_MOVE, 0u32, cx, cy, draw_demo, on_demo)
     assert hdr_hover.cursor_kind == CURSOR_POINTER
@@ -183,4 +198,228 @@ test "BWT1 binary widget tree envelope decodes containers, native slots, Unicode
     // Truncated envelope returns .None safely.
     assert decode_tree_envelope(raw[0u64..10u64]) is .None
     assert decode_tree_envelope(raw[0u64..raw.len() - 1u64]) is .None
+}
+
+test "a clip without area hides, and only an all-zero clip means none" {
+    assert sanitize_clip(1.0, 2.0, 30.0, 40.0) == [1.0, 2.0, 30.0, 40.0]
+    assert sanitize_clip(0.0, 0.0, 0.0, 0.0) == [0.0, 0.0, 0.0, 0.0]
+    // A region that is closed to no height still clips what is in it.
+    let hidden = sanitize_clip(0.0, 50.0, 200.0, 0.0)
+    assert hidden[2u64] > 0.0 && hidden[3u64] > 0.0
+    assert hidden[0u64] + hidden[2u64] < -1000.0
+}
+
+@derive(Copy)
+priv enum PageMsg { Tap, Close }
+
+/// Three buttons, and over them nothing, a popup that closes when pressed outside, one that does
+/// not, or a dialog.
+priv struct PageApp {
+    buttons: u32 = 3
+    over: str = ""
+    popup: ui.kit.PopoverConfig = ui.kit.PopoverConfig { width: 120.0 }
+    taps: u32 = 0
+    closed: u32 = 0
+}
+
+priv fn draw_page(app: PageApp, mut v: ui.View<PageMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            for i in 0u32..app.buttons { v.button("b$i", "Button $i", PageMsg.Tap) }
+        }
+        if app.over == "popup" {
+            ui.kit.popover(mut v, "over", true, .Light, app.popup, PageMsg.Close, { mut v =>
+                v.button("in", "In", PageMsg.Tap)
+            })
+        }
+        if app.over == "dialog" {
+            ui.kit.dialog(mut v, "over", true, "Sure?", .Light, PageMsg.Close, { mut v =>
+                v.button("in", "In", PageMsg.Tap)
+            })
+        }
+    }
+}
+
+priv fn on_page(mut app: PageApp, move msg: PageMsg, move cmds: ui.Cmds<PageMsg>) -> ui.Cmds<PageMsg> {
+    match msg {
+        .Tap => { app.taps += 1 }
+        .Close => { app.closed += 1; app.over = "" }
+    }
+    move cmds
+}
+
+priv fn send(mut host: BridgeHost<PageMsg>, mut app: PageApp, kind: u32, mods: u32, a: i32) -> BridgeHeader {
+    host.invalidate()
+    host.step_pod(mut app, 0, kind, mods, a, 0, draw_page, on_page)
+}
+
+priv fn tab(mut host: BridgeHost<PageMsg>, mut app: PageApp, mods: u32) -> (u64, bool) {
+    let hdr = send(mut host, mut app, ui.engine.EV_KEY, mods, ui.engine.HOST_KEY_TAB)
+    (hdr.focus_id, (hdr.flags & FLAG_TAB_OUT) != 0)
+}
+
+priv fn enter(mut host: BridgeHost<PageMsg>, mut app: PageApp, end: i32) -> u64 {
+    let hdr = send(mut host, mut app, ui.engine.EV_FOCUS, 0, end)
+    assert (hdr.flags & FLAG_TAB_OUT) == 0
+    hdr.focus_id
+}
+
+test "Tab leaves at either end, and comes in at the end it came from" {
+    let host = BridgeHost.open<PageMsg>(320.0, 200.0, 1.0, true)
+    let app = PageApp {}
+    let shift = 2u32
+    let _ = send(mut host, mut app, 0, 0, 0)
+    let first = enter(mut host, mut app, FOCUS_FIRST)
+    let (second, _) = tab(mut host, mut app, 0)
+    let (last, out) = tab(mut host, mut app, 0)
+    assert !out && first != 0 && second != 0 && last != 0
+    assert first != second && second != last && last != first
+    assert tab(mut host, mut app, 0) == (0u64, true)
+    assert enter(mut host, mut app, FOCUS_LAST) == last
+    assert tab(mut host, mut app, shift) == (second, false)
+    assert tab(mut host, mut app, shift) == (first, false)
+    assert tab(mut host, mut app, shift) == (0u64, true)
+    // From the first control again, even if another one still had focus.
+    assert enter(mut host, mut app, FOCUS_LAST) == last
+    assert enter(mut host, mut app, FOCUS_FIRST) == first
+    assert enter(mut host, mut app, 0) == first
+    app.buttons = 1
+    assert enter(mut host, mut app, FOCUS_LAST) == first
+    assert tab(mut host, mut app, 0) == (0u64, true)
+    app.buttons = 0
+    assert enter(mut host, mut app, FOCUS_FIRST) == 0
+    assert tab(mut host, mut app, 0) == (0u64, true)
+    assert app.taps == 0
+    host.close_pod()
+}
+
+test "Tab goes round in what covers the rest" {
+    let host = BridgeHost.open<PageMsg>(320.0, 200.0, 1.0, true)
+    for over in ["dialog", "popup"] {
+        let app = PageApp { over: over.clone() }
+        let _ = send(mut host, mut app, 0, 0, 0)
+        let (inside, _) = tab(mut host, mut app, 0)
+        assert inside != 0
+        for i in 0u32..4 {
+            let (at, out) = tab(mut host, mut app, 0)
+            assert at != 0 && !out
+        }
+    }
+    let app = PageApp { over: "popup", popup: ui.kit.PopoverConfig { width: 120.0, dismiss_on_outside: false } }
+    for i in 0u32..2 { let _ = send(mut host, mut app, 0, 0, 0) }
+    let outs = 0u32
+    for i in 0u32..5 {
+        if tab(mut host, mut app, 0).1 { outs += 1 }
+    }
+    assert outs == 1
+    host.close_pod()
+}
+
+test "a press in the host closes a popup that a press beside it closes" {
+    let host = BridgeHost.open<PageMsg>(320.0, 200.0, 1.0, true)
+    let stays = ui.kit.PopoverConfig { width: 120.0, dismiss_on_outside: false }
+    for (app, closes) in [
+        (PageApp {}, false),
+        (PageApp { over: "popup" }, true),
+        (PageApp { over: "popup", popup: stays }, false),
+        (PageApp { over: "dialog" }, false),
+    ] {
+        let page = PageApp { over: app.over.clone(), popup: app.popup }
+        let hdr = send(mut host, mut page, 0, 0, 0)
+        assert ((hdr.flags & FLAG_POPUP) != 0) == closes
+        let after = send(mut host, mut page, EV_PRESS_OUTSIDE, 0, 0)
+        assert (after.flags & FLAG_POPUP) == 0
+        assert page.closed == if closes { 1u32 } else { 0u32 }
+        assert page.taps == 0
+    }
+    host.close_pod()
+}
+
+/// What a page depends on, and how often the app was told of a tap and of something to close.
+@derive(Copy)
+priv struct TapApp { flag: bool = false, taps: u32 = 0, closed: u32 = 0 }
+
+priv fn on_tap(mut app: TapApp, move msg: PageMsg, move cmds: ui.Cmds<PageMsg>) -> ui.Cmds<PageMsg> {
+    match msg {
+        .Tap => { app.taps += 1 }
+        .Close => { app.closed += 1 }
+    }
+    move cmds
+}
+
+/// Open a host and show the first page of `draw`.
+priv fn open_tap(mut app: TapApp, draw: |TapApp, mut ui.View<PageMsg>| -> ()) -> BridgeHost<PageMsg> {
+    let host = BridgeHost.open<PageMsg>(320.0, 200.0, 1.0, true)
+    for _ in 0u32..3 {
+        host.invalidate()
+        let _ = host.step_pod(mut app, 0, 0, 0, 0, 0, draw, on_tap)
+    }
+    move host
+}
+
+priv fn draw_full_popover(app: TapApp, mut v: ui.View<PageMsg>) {
+    let cfg = ui.kit.PopoverConfig { width: 120.0, pad: 0.0, dismiss_on_outside: app.flag }
+    ui.kit.popover(mut v, "over", true, .Light, cfg, PageMsg.Close, { mut v =>
+        v.button_box("delete", "Delete", .Fill, .Fixed { pt: 28.0 }, ui.StyleId.none(), PageMsg.Tap)
+    })
+}
+
+test "a press in the host presses nothing inside a popup" {
+    for dismiss in [true, false] {
+        let app = TapApp { flag: dismiss }
+        let host = open_tap(mut app, draw_full_popover)
+        let _ = host.step_pod(mut app, 0, EV_PRESS_OUTSIDE, 0, 0, 0, draw_full_popover, on_tap)
+        assert app.taps == 0u32
+        assert app.closed == (if dismiss { 1u32 } else { 0u32 })
+    }
+}
+
+priv fn draw_long_list(_app: TapApp, mut v: ui.View<PageMsg>) {
+    v.scroll("list", ui.Box { w: .Fill, h: .Fixed(60.0) }) { mut v =>
+        v.text_field("name", "Name", ui.TextField { value: "abc" }, ui.FieldSpec {}, { move _change => PageMsg.Close })
+        for i in 0u32..12 { v.button("row$i", "Row $i", PageMsg.Tap) }
+    }
+    v.button("below", "Below", PageMsg.Tap)
+}
+
+test "Tab stays in the surface when the focused field is scrolled out of view" {
+    let app = TapApp {}
+    let host = open_tap(mut app, draw_long_list)
+    let field = host.step_pod(mut app, 0, ui.engine.EV_FOCUS, 0, FOCUS_FIRST, 0, draw_long_list, on_tap).focus_id
+    assert field != 0
+    let _ = host.step_pod(mut app, 0, ui.engine.EV_MOVE, 0, 320, 320, draw_long_list, on_tap)
+    let _ = host.step_pod(mut app, 0, ui.engine.EV_SCROLL, 0, 0, -1600, draw_long_list, on_tap)
+    host.invalidate()
+    let still = host.step_pod(mut app, 5000000000, 1, 0, 0, 0, draw_long_list, on_tap)
+    assert still.focus_id == field
+    let next = host.step_pod(mut app, 5000000000, ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0, draw_long_list, on_tap)
+    assert next.focus_id != 0 && next.focus_id != field
+    assert (next.flags & FLAG_TAB_OUT) == 0
+}
+
+priv fn draw_key_users(app: TapApp, mut v: ui.View<PageMsg>) {
+    let takes = app.flag
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button("first", "First", PageMsg.Tap)
+        v.on_input(|move e| if e.kind is .Focus { .Send(PageMsg.Close) } else { .Pass })
+        v.button("last", "Last", PageMsg.Tap)
+        v.on_input(|move e| if takes && e.kind is .Key { .. } { .Take } else { .Pass })
+    }
+}
+
+test "a last control that sees keys lets Tab leave, or keeps it" {
+    for takes in [false, true] {
+        let app = TapApp { flag: takes }
+        let host = open_tap(mut app, draw_key_users)
+        let last = host.step_pod(mut app, 0, ui.engine.EV_FOCUS, 0, FOCUS_LAST, 0, draw_key_users, on_tap).focus_id
+        assert app.closed == 0u32
+        for _ in 0u32..2 {
+            let hdr = host.step_pod(mut app, 0, ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0, draw_key_users, on_tap)
+            assert hdr.focus_id == (if takes { last } else { 0u64 })
+            assert ((hdr.flags & FLAG_TAB_OUT) != 0) == !takes
+            // The first control must not get focus on the way out.
+            assert app.closed == 0u32
+            if !takes { break }
+        }
+    }
 }

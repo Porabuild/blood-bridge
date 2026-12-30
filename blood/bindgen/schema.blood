@@ -75,6 +75,8 @@ pub struct RpcDef {
     pub reply: Vec<FieldDef>
     /// The handler only reads the model, so nothing is redrawn.
     pub read_only: bool
+    /// The handler runs on a worker thread without the model; an `apply_*` function takes its reply.
+    pub background: bool
     pub doc: str
 }
 
@@ -174,6 +176,7 @@ priv struct RawRpc {
     request: Vec<RawField> = []
     reply: Vec<RawField> = []
     read_only: bool = false
+    background: bool = false
     doc: Option<str> = .None
 }
 
@@ -360,7 +363,7 @@ priv fn is_reserved_word(name: str) -> bool {
         "extern" | "false" | "final" | "fn" | "for" | "gen" | "if" | "impl" | "in" => true
         "is" | "let" | "loop" | "macro" | "match" | "mod" | "move" | "mut" => true
         "namespace" | "needs" | "override" | "priv" | "provide" | "pub" | "ref" => true
-        "region" | "requires" | "return" | "self" | "Self" | "static" | "struct" => true
+        "recur" | "region" | "requires" | "return" | "self" | "Self" | "static" | "struct" => true
         "super" | "test" | "trait" | "true" | "try" | "type" | "typeof" | "unsafe" => true
         "unsized" | "use" | "virtual" | "where" | "while" | "with" | "yield" => true
         _ => false
@@ -379,7 +382,7 @@ priv fn is_ident(name: str) -> bool {
 }
 
 priv fn check_ident(label: str, name: str) fails { BindgenError } {
-    if !is_ident(name) {
+    if !is_ident(name) || name == "_" {
         fail BindgenError { message: "Invalid identifier for $label: '$name'" }
     }
     if name.starts_with("__bg_") {
@@ -435,7 +438,9 @@ priv struct Names {
 
 priv fn Names.new() -> Names {
     let types: Set<str> = Set.new<str>()
-    for t in ["bool", "u8", "u16", "u32", "i32", "u64", "i64", "f32", "f64", "str", "bytes",
+    for t in ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "str", "bytes",
+        "Option", "Some", "None", "Result", "Ok", "Err", "Vec", "String", "Box", "Self", "Default", "Clone",
+        "Debug", "PartialEq", "Into", "From", "AsRef", "Send", "FnOnce", "std", "ui", "blood_bridge",
         "RpcClient", "ModuleEvent", "WidgetMeta", "WIDGET_CATALOG", "facade"] {
         let _ = types.insert(t.clone())
     }
@@ -450,7 +455,7 @@ priv fn Names.new() -> Names {
 
 priv fn Names.claim_type(mut n: Names, name: str, label: str) fails { BindgenError } {
     if !n.types.insert(name.clone()) {
-        fail BindgenError { message: "Generated symbol collision for $label: '$name'" }
+        fail BindgenError { message: "Generated symbol collision for $label: '$name' is already used in the generated code" }
     }
 }
 
@@ -506,9 +511,10 @@ priv fn check_default(
                 }
                 .F32 | .F64 => {
                     if v.as_f64() is .Some(x) {
-                        if std.f64.is_finite(x) { return Default.Float { value: x } }
+                        let fits = scalar != .F32 || (x >= -3.4028234663852886e38 && x <= 3.4028234663852886e38)
+                        if fits && std.f64.is_finite(x) { return Default.Float { value: x } }
                     }
-                    fail BindgenError { message: "$at: $name default must be a finite number, got $v" }
+                    fail BindgenError { message: "$at: $name default must be a finite number in range, got $v" }
                 }
                 .Bytes => {
                     fail BindgenError { message: "$at: non-null default is not supported for `bytes`" }
@@ -678,9 +684,9 @@ priv fn parse_widget(
     n.claim_type("${name}Builder", "widget $name builder")?
     n.claim_const("KIND_${to_screaming_snake(name)}", "widget $name")?
 
-    let blood_fn = raw.blood_fn.trim()
+    let blood_fn = normalize_doc(raw.blood_fn)
     let doc = normalize_doc(raw.doc ?? "")
-    let blood_file = slashes(raw.blood_file)
+    let blood_file = slashes(normalize_doc(raw.blood_file))
     let blood_sig = normalize_doc(raw.blood_sig ?? "")
     if map is .Some(m) && !blood_fn.is_empty() {
         let .Some(at) = by_name.lookup(blood_fn) else {
@@ -690,10 +696,20 @@ priv fn parse_widget(
         }
         let entry = m.sigs[at]
         doc = or_else(normalize_doc(entry.doc ?? ""), doc)
-        blood_file = slashes(entry.file ?? "")
+        blood_file = slashes(normalize_doc(entry.file ?? ""))
         blood_sig = normalize_doc(entry.sig ?? "")
     }
     let fields = parse_fields(n, enums, raw.fields, "widget $name")?
+    let setters: Set<str> = Set.new<str>()
+    let params: Set<str> = Set.new<str>()
+    for f in fields {
+        if f.required && !params.insert(builder_param(f.name)) {
+            fail BindgenError { message: "Widget $name fields generate the same parameter: '${builder_param(f.name)}'" }
+        }
+        if !setters.insert(builder_setter(f.name)) {
+            fail BindgenError { message: "Widget $name fields generate the same setter: '${builder_setter(f.name)}'" }
+        }
+    }
     WidgetDef {
         name: move name
         tag: tag
@@ -730,6 +746,9 @@ priv fn parse_module(mut n: Names, raw: RawModule) -> ModuleDef fails { BindgenE
     check_author_path("module.update", raw.update)?
     check_ident("module.session", raw.session)?
     n.claim_type(raw.session, "module.session")?
+    if raw.session == raw.model || raw.session == raw.msg {
+        fail BindgenError { message: "module.session '${raw.session}' is also the name of the model or the message" }
+    }
     let layers: Set<str> = Set.new<str>()
     for p in raw.layers {
         for part in p.split(".") { check_ident("module.provide", part)? }
@@ -760,6 +779,7 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
     if raw.schema_version != 1 {
         fail BindgenError { message: "Unsupported schema_version: ${raw.schema_version}" }
     }
+    for part in raw.blood_namespace.trim().split(".") { check_ident("blood_namespace", part)? }
     let n = Names.new()
 
     let enums: Vec<EnumDef> = []
@@ -795,8 +815,14 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
         n.claim_type("${name}Reply", "rpc $name reply")?
         n.claim_const("RPC_${to_screaming_snake(name)}", "rpc $name")?
         let method = to_snake_case(name)
-        if method == "new" || !n.rpc_fns.insert(method.clone()) {
-            fail BindgenError { message: "Duplicate or reserved RPC snake_case method name: '$method'" }
+        if r.read_only && r.background {
+            fail BindgenError { message: "RPC $name cannot be both read_only and background" }
+        }
+        let methods: Vec<str> = if r.background { ["start_$method", "finish_$method"] } else { [method.clone()] }
+        for m in methods {
+            if m == "new" || is_reserved_word(m) || !n.rpc_fns.insert(m.clone()) {
+                fail BindgenError { message: "Duplicate or reserved RPC snake_case method name: '$m'" }
+            }
         }
         let request = parse_fields(n, enums, r.request, "rpc $name.request")?
         let reply = parse_fields(n, enums, r.reply, "rpc $name.reply")?
@@ -806,6 +832,7 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
             request: move request
             reply: move reply
             read_only: r.read_only
+            background: r.background
             doc: normalize_doc(r.doc ?? "")
         })
     }
@@ -815,6 +842,9 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
     for ev in raw.events {
         let name = ev.name.clone()
         check_ident("event", name)?
+        if name == "Unknown" {
+            fail BindgenError { message: "Event name 'Unknown' is reserved for the generated fallback" }
+        }
         let tag = claim_tag(mut event_tags, "Event $name tag", ev.tag, 0xFFFFFFFF)?
         n.claim_type("${name}Event", "event $name")?
         n.claim_const("EV_${to_screaming_snake(name)}", "event $name")?
@@ -835,7 +865,7 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
     if raw.module is .Some(m) { module = .Some(parse_module(mut n, m)?) }
 
     BridgeSchema {
-        package: raw.package.trim()
+        package: normalize_doc(raw.package)
         blood_namespace: raw.blood_namespace.trim()
         rust_module_doc: normalize_doc(raw.rust_module_doc ?? "")
         enums: move enums
@@ -845,6 +875,49 @@ pub fn parse_schema(text: str, map: Option<BloodMap>) -> BridgeSchema fails { Bi
         widgets: move widgets
         module: move module
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint
+// ---------------------------------------------------------------------------
+
+priv fn type_text(ty: Type) -> str {
+    match ty {
+        .Scalar { scalar } => scalar_name(scalar)
+        .Enum { name } | .Record { name } => name.clone()
+        .Option { inner } => "option<${type_text(inner.view())}>"
+        .List { inner } => "vec<${type_text(inner.view())}>"
+    }
+}
+
+priv fn push_wire_fields(mut out: str, kind: str, name: str, tag: u64, fields: Vec<FieldDef>) {
+    out.push("$kind $name $tag\n")
+    for f in fields { out.push(" ${f.name}:${type_text(f.ty)}\n") }
+}
+
+/// Everything in `s` that both sides of the wire must agree on. Docs and defaults are left out.
+priv fn wire_text(s: BridgeSchema) -> str {
+    let out = "blood-bridge 2 ${s.package}\n"
+    for e in s.enums {
+        out.push("enum ${e.name}\n")
+        for v in e.variants { out.push(" ${v.name}=${v.tag}\n") }
+    }
+    for r in s.records { push_wire_fields(mut out, "record", r.name, 0, r.fields) }
+    for r in s.rpcs {
+        push_wire_fields(mut out, if r.background { "background" } else { "rpc" }, r.name, r.op, r.request)
+        push_wire_fields(mut out, "reply", r.name, r.op, r.reply)
+    }
+    for ev in s.events { push_wire_fields(mut out, "event", ev.name, ev.tag, ev.fields) }
+    for w in s.widgets { push_wire_fields(mut out, "widget", w.name, w.tag, w.fields) }
+    out
+}
+
+/// FNV-1a hash of `wire_text`, as 16 hex digits. Equal on both sides of a matching build.
+pub fn fingerprint(s: BridgeSchema) -> str {
+    let text = wire_text(s)
+    let h = 0xcbf29ce484222325u64
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+    hex(h, 16)
 }
 
 // ---------------------------------------------------------------------------

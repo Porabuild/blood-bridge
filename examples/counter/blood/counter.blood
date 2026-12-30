@@ -1,5 +1,5 @@
 /// Minimal runnable Mode A `blood_bridge` module exporting a typed counter
-/// protocol, POD display list, and one `NativeSlot`. The 23 `blood_bridge_*` exports are
+/// protocol, POD display list, and one `NativeSlot`. The `blood_bridge_*` exports are
 /// generated into `exports_gen.blood` from the `module` block in `schema.json`.
 namespace counter_demo
 
@@ -72,7 +72,7 @@ test "counter_demo handles typed RPCs, emits events, exports POD frame and Nativ
     let w = blood_bridge.BinWriter.new()
     IncrementRequest { delta: 5 }.encode(mut w)
     let rep = [0u8; 64]
-    let n = blood_bridge_dispatch_rpc(h, RPC_INCREMENT, w.bytes.view_of(), mut rep, mut hdr)
+    let n = blood_bridge_dispatch_rpc(h, 2000000u64, RPC_INCREMENT, w.bytes.view_of(), mut rep, mut hdr)
     assert n > 0u32
     let .Some(parsed) = decode_increment_reply(rep[0u64..n.to_u64()]) else { assert false; return }
     assert parsed.state.count == 5

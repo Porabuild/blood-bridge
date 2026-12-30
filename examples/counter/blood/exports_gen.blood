@@ -18,7 +18,7 @@ priv struct BridgeSession {
 /// Advance the surface one step and write its header. Every step goes through here.
 priv fn bridge_step(mut s: BridgeSession, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut hdr_out: [u32]) -> u32 needs { ui.WindowHost } {
     let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())
-    let hdr = if s.host.tier == blood_bridge.TIER_GPU_PIXELS {
+    let _ = if s.host.tier == blood_bridge.TIER_GPU_PIXELS {
         s.host.step_gpu(mut s.model, now_ns, kind, mods, a, b, draw_counter, { mut m, move msg, move cmds =>
             on_counter(mut m, mut outbox, move msg, move cmds)
         })
@@ -28,10 +28,7 @@ priv fn bridge_step(mut s: BridgeSession, now_ns: u64, kind: u32, mods: u32, a: 
         })
     }
     s.host.outbox = move outbox
-    hdr.events = s.host.outbox.items.len().to_u32()
-    hdr.event_bytes = s.host.outbox.payload.len().to_u32()
-    s.host.last_header = move hdr
-    blood_bridge.write_header(s.host.last_header, mut hdr_out)
+    s.host.write_current_header(mut hdr_out)
 }
 
 /// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.
@@ -47,6 +44,11 @@ priv fn bridge_edit(mut s: BridgeSession, id: u64, now_ns: u64, basis: u64, cmd:
 @export("blood_bridge_abi_version")
 pub fn blood_bridge_abi_version() -> u32 {
     blood_bridge.BRIDGE_ABI_VERSION
+}
+
+@export("blood_bridge_schema_fingerprint")
+pub fn blood_bridge_schema_fingerprint() -> u64 {
+    SCHEMA_FINGERPRINT
 }
 
 @export("blood_bridge_create")
@@ -132,32 +134,43 @@ pub fn blood_bridge_take_clipboard(handle: u64, mut out: [u8]) -> u32 {
 }
 
 @export("blood_bridge_dispatch_rpc")
-pub fn blood_bridge_dispatch_rpc(handle: u64, op: u32, req: [u8], mut reply_out: [u8], mut hdr_out: [u32]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<BridgeSession>(handle) else { return 0u32 }
+pub fn blood_bridge_dispatch_rpc(handle: u64, now_ns: u64, op: u32, req: [u8], mut reply_out: [u8], mut hdr_out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<BridgeSession>(handle) else { return blood_bridge.RPC_NO_SESSION }
     defer { std.hot.box_put<BridgeSession>(handle, move s) }
     if op == RPC_INCREMENT {
-        let .Some(args) = decode_increment_request(req) else { return 0u32 }
+        let .Some(args) = decode_increment_request(req) else { return blood_bridge.RPC_BAD_REQUEST }
         let reply = handle_increment(mut s.model, mut s.host.outbox, move args)
         s.host.invalidate()
-        let next_ns = s.host.last_now_ns + 1000000u64
-        let _ = provide { ui.WindowHost } { bridge_step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
-        return write_increment_reply(reply, mut reply_out)
+        let _ = provide { ui.WindowHost } { bridge_step(mut s, now_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
+        let w = blood_bridge.BinWriter.new()
+        reply.encode(mut w)
+        return s.host.finish_rpc(w.bytes.view_of(), mut reply_out)
     }
     if op == RPC_SET_LABEL {
-        let .Some(args) = decode_set_label_request(req) else { return 0u32 }
+        let .Some(args) = decode_set_label_request(req) else { return blood_bridge.RPC_BAD_REQUEST }
         let reply = handle_set_label(mut s.model, mut s.host.outbox, move args)
         s.host.invalidate()
-        let next_ns = s.host.last_now_ns + 1000000u64
-        let _ = provide { ui.WindowHost } { bridge_step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
-        return write_set_label_reply(reply, mut reply_out)
+        let _ = provide { ui.WindowHost } { bridge_step(mut s, now_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
+        let w = blood_bridge.BinWriter.new()
+        reply.encode(mut w)
+        return s.host.finish_rpc(w.bytes.view_of(), mut reply_out)
     }
     if op == RPC_QUERY_STATE {
-        let .Some(_) = decode_query_state_request(req) else { return 0u32 }
+        let .Some(_) = decode_query_state_request(req) else { return blood_bridge.RPC_BAD_REQUEST }
         let reply = handle_query_state(s.model)
         let _ = s.host.write_current_header(mut hdr_out)
-        return write_query_state_reply(reply, mut reply_out)
+        let w = blood_bridge.BinWriter.new()
+        reply.encode(mut w)
+        return s.host.finish_rpc(w.bytes.view_of(), mut reply_out)
     }
-    0u32
+    blood_bridge.RPC_UNKNOWN_OP
+}
+
+@export("blood_bridge_read_reply")
+pub fn blood_bridge_read_reply(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<BridgeSession>(handle) else { return blood_bridge.RPC_NO_SESSION }
+    defer { std.hot.box_put<BridgeSession>(handle, move s) }
+    s.host.read_reply(mut out)
 }
 
 @export("blood_bridge_read_quads")

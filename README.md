@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="blood-bridge — single Blood source driving Blood Native, Rune, and GPUI through C-ABI v1, BWT1, and HostVTable" width="100%" />
+  <img src="docs/assets/hero.svg" alt="blood-bridge — single Blood source driving Blood Native, Rune, and GPUI through C-ABI v2, BWT1, and HostVTable" width="100%" />
 </p>
 
 <p align="center">
@@ -31,6 +31,8 @@ Building the same UI component library, interactive canvas, or high-speed engine
   - **Tier 1 (`RenderTier::GpuPixels`):** Offscreen Blood GPU surface (`BGRA8` / `RGBA8`) composited in O(1) into Rune `El::pixels` or GPUI `RenderImage`, with overlay portal escape.
   - **Tier 2 (`RenderTier::VectorPod`):** Flat POD display-list planes (`Quad`, `Tri`, `Stroke`, `TextRun`, `ClipRect`, `A11yNode`, `NativeSlot`) drawn natively by the host renderer.
 - **Full `HostVTable`:** Push-based `Wakeup` (`Idle` = **0% idle CPU**, `At(deadline_ns)`, `Now`), OS cursor sync, UTF-16-safe OS IME preedit/commit, bidirectional clipboard, and intrinsic base-layer sizing.
+- **Accessible:** Screen readers see every control, its state, and plain text in both tiers, and can press, focus, and edit.
+- **Errors That Name the Cause:** A host refuses a library built from another schema, and an RPC error says whether the operation is unknown, the request is malformed, or the session was lost to a trap.
 - **Zero Bloat:** Both `crates/blood-bridge` (raw `LoadLibraryW` / `dlopen`) and `blood/bindgen` (Blood) ship with **zero external runtime dependencies**.
 
 ---
@@ -39,7 +41,7 @@ Building the same UI component library, interactive canvas, or high-speed engine
 
 ```mermaid
 flowchart LR
-    B["Blood Module\n(ui.App&lt;Msg&gt; cdylib)"] --> ABI["blood_bridge C-ABI v1\n23 exports · 48-word header"]
+    B["Blood Module\n(ui.App&lt;Msg&gt; cdylib)"] --> ABI["blood_bridge C-ABI v2\n25 exports · 48-word header"]
     S["schema.json"] --> BG["blood-bindgen\n(Blood, 0 deps)"]
     BG -.->|"protocol_gen.blood, exports_gen.blood"| B
     BG -.->|"protocol_gen.rs"| R["blood-bridge\n(Rust 2024, 0 deps)"]
@@ -123,15 +125,36 @@ cargo run -p blood-bridge-counter-example --features live --locked
 ### 3. Mount Inside Any Rust Host
 
 ```rust
-use std::sync::Arc;
-use blood_bridge::{BridgeSession, BridgeTransport, DynamicTransport, RenderTier, Wakeup};
+use blood_bridge::{BridgeSession, RenderTier};
 
-let transport: Arc<dyn BridgeTransport> = Arc::new(DynamicTransport::load("./counter_demo.dll")?);
+// The generated `load` refuses a library that was built from another version of the schema.
+let transport = protocol_gen::load("./counter_demo.dll")?;
 let mut session = BridgeSession::open(transport, 360.0, 200.0, 1.0, RenderTier::VectorPod, &[])?;
 
 let frame = session.frame();
 println!("quads={}, runs={}, slots={}, wakeup={:?}", frame.quads.len(), frame.runs.len(), frame.slots.len(), session.wakeup());
 ```
+
+To show it in a window, give the session to `blood_bridge_gpui::BloodBridgeView` or `blood_bridge_rune::RuneBridgeSurface`. In Rune, turn on `with_input_method(true)` and pass `App::on_ime` events to `handle_ime` to get dead keys, CJK, and the emoji picker, and step Blood with `BloodInput::Tick` in the app's `poll` hook to keep its animations going.
+
+The view and the host's own controls work as one page:
+
+- **Tab** goes through Blood's controls and then on to the host's next one, and Shift+Tab comes back the same way. It stays inside an open dialog, and wherever the module binds the key itself.
+- **A press outside the view** closes a Blood popup that a press beside it would close, and still does what it does in the host. Dialogs stay open.
+
+Other hosts send `BloodInput::FocusByTab` when Tab brings focus and `BloodInput::PressOutside` for a press elsewhere, and move on when `header().tab_left()` says so.
+
+Screen readers work on macOS, Windows, and Linux in Rune. GPUI 0.3 itself has two limits, which affect its own controls too:
+
+- **macOS:** VoiceOver does not follow the keyboard focus, and its own cursor can stop at the window's first control, because GPUI's window does not tell it where the focus is ([gpui#201](https://github.com/zed-industries/gpui/issues/201)). With that fixed in GPUI, VoiceOver reads every control.
+- **Linux:** positions are relative to the window instead of the screen ([gpui#203](https://github.com/zed-industries/gpui/issues/203), [gpui#223](https://github.com/zed-industries/gpui/issues/223)). Reading, focus, and actions are not affected, but tools that point at a control on the screen miss it.
+
+### 4. Slow Work, Restarts, and Hot Reload
+
+- **Slow RPCs:** mark one `"background": true` in the schema and it runs on a worker thread while the UI goes on ([guide](blood/bindgen/README.md#slow-work)).
+- **After a trap:** a Blood trap ends only its own session. Calls then fail with `BridgeError::SessionLost` and `session.is_lost()` is true; `session.restart(&[])` starts the module again. In GPUI, observers of the view are notified; in Rune, check in your view function.
+- **Hot reload:** `HotReload::load(path)` watches the library, and `session.reload(..)` swaps in each rebuild without restarting the host. The model starts fresh, and old versions stay in memory, so use it only in development.
+- **Several modules in one program** work side by side. On macOS each gets its own Objective-C class names, through a temporary copy of the library. A program signed with library validation refuses such copies and loads the library as it is; macOS then warns that classes are "implemented in both", and the modules share them.
 
 ---
 
@@ -139,7 +162,7 @@ println!("quads={}, runs={}, slots={}, wakeup={:?}", frame.quads.len(), frame.ru
 
 | Contract | Summary |
 | --- | --- |
-| **C-ABI (`BRIDGE_ABI_VERSION = 1`)** | 23 `blood_bridge_*` exports: lifecycle (`abi_version`, `create`, `destroy`, `configure`, `resize`), input/IME (`step`, `edit`, `set_preedit`, `clear_preedit`), clipboard (`set_clipboard`, `take_clipboard`), RPC (`dispatch_rpc`), POD planes (`read_quads`, `read_tris`, `read_strokes`, `read_clips`, `read_runs`, `read_text`, `read_names`, `read_a11y`, `read_slots`), events (`drain_events`), Tier 1 pixels (`copy_pixels`). |
+| **C-ABI (`BRIDGE_ABI_VERSION = 2`)** | 25 `blood_bridge_*` exports: lifecycle (`abi_version`, `schema_fingerprint`, `create`, `destroy`, `configure`, `resize`), input/IME (`step`, `edit`, `set_preedit`, `clear_preedit`), clipboard (`set_clipboard`, `take_clipboard`), RPC (`dispatch_rpc`, `read_reply`), POD planes (`read_quads`, `read_tris`, `read_strokes`, `read_clips`, `read_runs`, `read_text`, `read_names`, `read_a11y`, `read_slots`), events (`drain_events`), Tier 1 pixels (`copy_pixels`). Modules with background RPCs add `run_background` and `background_reply`. |
 | **48-word `BridgeHeader`** | Primitive counts, push-based `Wakeup` flags & nanosecond deadline, `CursorKind`, focus & IME cursor rect, intrinsic base-layer `(content_w, content_h)`, and monotonic `frame_seq` / `pixel_seq`. |
 | **`BWT1` Envelope (`OP_COMMIT_TREE = 0x4257_0001`)** | Little-endian arena with `TREE_FLAG_FORCE_PROPS`, built-in containers (`KIND_STACK`, `KIND_ROW`, `KIND_NATIVE_SLOT`, `KIND_SCROLL`), and bounds-checked widget payloads. |
 | **Safety** | Process-pinned module handles keep Blood's per-thread exit hooks mapped; `unsafe` is isolated to `crates/blood-bridge/src/dylib.rs`. All Rust decoders reject truncated or malformed frames without panicking. |

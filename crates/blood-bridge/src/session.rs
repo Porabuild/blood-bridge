@@ -1,16 +1,28 @@
 //! Safe RAII [`BridgeSession`] over any [`BridgeTransport`] (live Blood cdylib or mock).
 
-use std::sync::{Arc, Mutex};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use crate::abi::{
     A11Y_STRIDE_F32, A11Y_STRIDE_U32, A11yNode, BRIDGE_ABI_VERSION, BloodInput, BridgeEvent,
-    BridgeHeader, CLIP_STRIDE_F32, ClipRect, CursorKind, EVENT_STRIDE_U32, EditOp, Frame,
-    HEADER_WORDS, HostVTable, ImeState, NativeSlotRect, PixelFormat, PixelFrame, QUAD_STRIDE_F32,
-    QUAD_STRIDE_U32, Quad, RUN_STRIDE_F32, RUN_STRIDE_U32, RenderTier, SLOT_STRIDE_F32,
-    SLOT_STRIDE_U32, STROKE_STRIDE_F32, STROKE_STRIDE_U32, Stroke, TRI_STRIDE_F32, TRI_STRIDE_U32,
-    TextRun, Tri, Wakeup,
+    BridgeHeader, CLIP_STRIDE_F32, ClipRect, CursorKind, EVENT_STRIDE_U32, EditOp, FLAG_ANIMATING,
+    FLAG_CLIPBOARD_DIRTY, FLAG_HAS_DEADLINE, FLAG_QUIT, Frame, HEADER_WORDS, HostVTable, ImeState,
+    NativeSlotRect, PixelFormat, PixelFrame, QUAD_STRIDE_F32, QUAD_STRIDE_U32, Quad,
+    RUN_STRIDE_F32, RUN_STRIDE_U32, RenderTier, SLOT_STRIDE_F32, SLOT_STRIDE_U32,
+    STROKE_STRIDE_F32, STROKE_STRIDE_U32, Stroke, TRI_STRIDE_F32, TRI_STRIDE_U32, TextRun, Tri,
+    Wakeup,
 };
-use crate::dylib::BridgeError;
+use crate::dylib::{BridgeError, compare_schema};
+
+/// The current time, where the platform has a clock.
+fn monotonic() -> Option<Instant> {
+    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
+        None
+    } else {
+        Some(Instant::now())
+    }
+}
 
 /// Low-level transport backing a [`BridgeSession`].
 pub trait BridgeTransport: Send + Sync {
@@ -75,11 +87,27 @@ pub trait BridgeTransport: Send + Sync {
     fn dispatch_rpc(
         &self,
         handle: u64,
+        now_ns: u64,
         op: u32,
         req: &[u8],
         reply_out: &mut [u8],
         header_out: &mut [u32; HEADER_WORDS],
     ) -> Result<usize, BridgeError>;
+    /// Copy the last RPC reply that did not fit its buffer. Returns its length, or 0 when the
+    /// module keeps none.
+    fn read_reply(&self, _handle: u64, _out: &mut [u8]) -> usize {
+        0
+    }
+    /// Fingerprint of the schema the module was built from, when it reports one.
+    fn schema_fingerprint(&self) -> Option<u64> {
+        None
+    }
+    /// Run a background RPC to completion on the calling thread, without a session.
+    fn run_background(&self, _op: u32, _req: &[u8]) -> Result<Vec<u8>, BridgeError> {
+        Err(BridgeError::MissingSymbol {
+            symbol: "blood_bridge_run_background",
+        })
+    }
     fn read_quads(&self, handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize;
     fn read_tris(&self, handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize;
     fn read_strokes(&self, handle: u64, out_f32: &mut [f32], out_u32: &mut [u32]) -> usize;
@@ -102,20 +130,28 @@ pub struct BridgeSession {
     width: f32,
     height: f32,
     scale: f32,
-    dark: bool,
     tier: RenderTier,
     now_ns: u64,
+    /// When the host last told the time, to keep Blood's clock going between its calls.
+    clock_set: Option<Instant>,
     header: BridgeHeader,
     frame: Arc<Frame>,
     pixels: Option<Arc<PixelFrame>>,
     last_pixel_seq: u32,
+    /// Added to pixel sequence numbers, so they keep growing when a reload restarts Blood's.
+    pixel_epoch: u32,
     pending_events: Vec<BridgeEvent>,
     transport: Arc<dyn BridgeTransport>,
+    schema: Option<u64>,
+    /// Set when a call trapped: Blood cannot use the session any more.
+    lost: Option<String>,
+    // Blood ties a handle to the thread that created it, so the session must stay there.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for BridgeSession {
     fn drop(&mut self) {
-        if self.handle != 0 {
+        if self.handle != 0 && self.lost.is_none() {
             let _ = self.transport.destroy(self.handle);
             self.handle = 0;
         }
@@ -131,6 +167,32 @@ impl BridgeSession {
         scale: f32,
         tier: RenderTier,
         init_payload: &[u8],
+    ) -> Result<Self, BridgeError> {
+        Self::open_from(
+            transport,
+            width,
+            height,
+            scale,
+            tier,
+            init_payload,
+            0,
+            1_000_000,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`open` plus the state a reload carries over"
+    )]
+    fn open_from(
+        transport: Arc<dyn BridgeTransport>,
+        width: f32,
+        height: f32,
+        scale: f32,
+        tier: RenderTier,
+        init_payload: &[u8],
+        pixel_epoch: u32,
+        now_ns: u64,
     ) -> Result<Self, BridgeError> {
         let w = if width.is_finite() && width > 1.0 {
             width
@@ -153,18 +215,108 @@ impl BridgeSession {
             width: w,
             height: h,
             scale: sc,
-            dark: false,
             tier,
-            now_ns: 1_000_000,
+            now_ns,
+            clock_set: monotonic(),
             header: BridgeHeader::default(),
             frame: Arc::new(Frame::default()),
             pixels: None,
             last_pixel_seq: 0,
+            pixel_epoch,
             pending_events: Vec::new(),
+            schema: transport.schema_fingerprint(),
             transport,
+            lost: None,
+            _not_send: PhantomData,
         };
         session.step_wire(session.now_ns, 0, 0, 0, 0)?;
         Ok(session)
+    }
+
+    /// Replace the Blood module behind this session with `transport`'s, keeping size, scale,
+    /// theme, and render tier. The new model starts fresh; pass `init_payload` to a `create`
+    /// hook to restore what matters. On failure the current module keeps running.
+    pub fn reload(
+        &mut self,
+        transport: Arc<dyn BridgeTransport>,
+        init_payload: &[u8],
+    ) -> Result<(), BridgeError> {
+        self.advance_clock();
+        let mut next = Self::open_from(
+            transport,
+            self.width,
+            self.height,
+            self.scale,
+            self.tier,
+            init_payload,
+            self.pixel_epoch.wrapping_add(self.last_pixel_seq),
+            self.now_ns,
+        )?;
+        let dark = self.header.is_dark();
+        if next.header.is_dark() != dark {
+            let events = next.configure(dark, self.scale, self.tier, &[])?;
+            next.requeue_events(events);
+        }
+        next.requeue_events(std::mem::take(&mut self.pending_events));
+        *self = next;
+        Ok(())
+    }
+
+    /// Start the same module again with a fresh model, for example after a trap.
+    pub fn restart(&mut self, init_payload: &[u8]) -> Result<(), BridgeError> {
+        self.reload(Arc::clone(&self.transport), init_payload)
+    }
+
+    /// Whether an earlier call trapped. Every call fails until [`Self::restart`].
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.lost.is_some()
+    }
+
+    /// Refuse to go on when the module was built from a schema other than `expected`.
+    /// Generated clients call this; modules without a fingerprint are accepted.
+    pub fn expect_schema(&self, expected: u64) -> Result<(), BridgeError> {
+        compare_schema(self.schema, expected)
+    }
+
+    /// Events Blood discarded since the session opened because its outbox was full.
+    #[must_use]
+    pub fn dropped_events(&self) -> u32 {
+        self.header.events_dropped
+    }
+
+    /// Take the host's time for a step.
+    fn set_clock(&mut self, now_ns: u64) {
+        self.now_ns = self.now_ns.max(now_ns);
+        self.clock_set = monotonic();
+    }
+
+    /// Move Blood's clock to the present for calls that carry no time. Otherwise a timer that
+    /// an RPC starts after an idle period would already have run out.
+    fn advance_clock(&mut self) {
+        let passed = self.clock_set.map_or(1_000_000, |at| {
+            u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        let now_ns = self.now_ns.saturating_add(passed);
+        self.set_clock(now_ns);
+    }
+
+    fn check_alive(&self) -> Result<(), BridgeError> {
+        match &self.lost {
+            Some(cause) => Err(BridgeError::SessionLost {
+                cause: cause.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Remember a trap, and stop asking the host for more frames.
+    fn track<T>(&mut self, result: Result<T, BridgeError>) -> Result<T, BridgeError> {
+        if let Err(BridgeError::BloodTrap { message, .. }) = &result {
+            self.lost = Some(message.clone());
+            self.header.flags &= !(FLAG_ANIMATING | FLAG_HAS_DEADLINE | FLAG_CLIPBOARD_DIRTY);
+        }
+        result
     }
 
     #[must_use]
@@ -233,6 +385,12 @@ impl BridgeSession {
         std::mem::take(&mut self.pending_events)
     }
 
+    /// Put drained events back in front, for code that collects them in several steps.
+    pub fn requeue_events(&mut self, mut events: Vec<BridgeEvent>) {
+        events.append(&mut self.pending_events);
+        self.pending_events = events;
+    }
+
     /// Reconfigure dark mode, pixel scale, render tier, or module config bytes, then re-step.
     pub fn configure(
         &mut self,
@@ -241,13 +399,14 @@ impl BridgeSession {
         tier: RenderTier,
         cfg_payload: &[u8],
     ) -> Result<Vec<BridgeEvent>, BridgeError> {
-        self.dark = dark;
+        self.check_alive()?;
         self.scale = scale;
         self.tier = tier;
-        self.transport
-            .configure(self.handle, dark, scale, tier as u32, cfg_payload)?;
-        self.now_ns = self.now_ns.saturating_add(1_000_000);
-        self.step_wire(self.now_ns, 0, 0, 0, 0)?;
+        let done = self
+            .transport
+            .configure(self.handle, dark, scale, tier as u32, cfg_payload);
+        self.track(done)?;
+        self.refresh()?;
         Ok(self.drain_events())
     }
 
@@ -256,11 +415,12 @@ impl BridgeSession {
         if (self.width - width).abs() < 0.01 && (self.height - height).abs() < 0.01 {
             return Ok(Vec::new());
         }
+        self.check_alive()?;
         self.width = width;
         self.height = height;
-        self.transport.resize(self.handle, width, height)?;
-        self.now_ns = self.now_ns.saturating_add(1_000_000);
-        self.step_wire(self.now_ns, 0, 0, 0, 0)?;
+        let done = self.transport.resize(self.handle, width, height);
+        self.track(done)?;
+        self.refresh()?;
         Ok(self.drain_events())
     }
 
@@ -270,7 +430,7 @@ impl BridgeSession {
         now_ns: u64,
         input: &BloodInput,
     ) -> Result<Vec<BridgeEvent>, BridgeError> {
-        self.now_ns = self.now_ns.max(now_ns);
+        self.set_clock(now_ns);
         if let BloodInput::Resize { width, height } = *input {
             self.width = width;
             self.height = height;
@@ -314,9 +474,10 @@ impl BridgeSession {
         caret: u32,
         text: &str,
     ) -> Result<bool, BridgeError> {
-        self.now_ns = self.now_ns.max(now_ns);
+        self.check_alive()?;
+        self.set_clock(now_ns);
         let mut raw_hdr = [0u32; HEADER_WORDS];
-        let ok = self.transport.edit(
+        let done = self.transport.edit(
             self.handle,
             self.header.focus_id,
             self.now_ns,
@@ -326,11 +487,72 @@ impl BridgeSession {
             caret,
             text.as_bytes(),
             &mut raw_hdr,
-        )?;
+        );
+        let ok = self.track(done)?;
         if ok && raw_hdr[0] == BRIDGE_ABI_VERSION {
             self.ingest_header(&raw_hdr);
         }
         Ok(ok)
+    }
+
+    /// Focus the text field `id` and replace all of its text, for assistive technology. Returns
+    /// `false` when Blood does not report the field's text or refuses the edit.
+    pub fn set_field_text(
+        &mut self,
+        now_ns: u64,
+        id: u64,
+        text: &str,
+    ) -> Result<bool, BridgeError> {
+        self.clear_preedit()?;
+        if self.header.focus_id != id {
+            let action = crate::abi::A11yAction::Focus;
+            let events = self.step(now_ns, &BloodInput::Accessibility { action, id })?;
+            self.requeue_events(events);
+        }
+        let frame = self.frame();
+        let Some(old) = frame.focused_text().filter(|_| self.header.focus_id == id) else {
+            return Ok(false);
+        };
+        self.replace_text(now_ns, EditOp::Paste, 0, old.len() as u32, text)
+    }
+
+    /// Put `text` over the bytes `anchor..caret`. Blood ignores an edit that brings no text, so
+    /// an empty one deletes them.
+    fn replace_text(
+        &mut self,
+        now_ns: u64,
+        op: EditOp,
+        anchor: u32,
+        caret: u32,
+        text: &str,
+    ) -> Result<bool, BridgeError> {
+        let op = match text {
+            "" if anchor == caret => return Ok(true),
+            "" => EditOp::Backspace,
+            _ => op,
+        };
+        self.edit(now_ns, op, anchor, caret, text)
+    }
+
+    /// End a composition and put `text` over the bytes `anchor..caret` of the focused field.
+    /// Types it key by key when the module takes no edits. Events wait for the next drain.
+    pub fn commit_text(
+        &mut self,
+        now_ns: u64,
+        anchor: u32,
+        caret: u32,
+        text: &str,
+    ) -> Result<(), BridgeError> {
+        self.clear_preedit()?;
+        if self.replace_text(now_ns, EditOp::Commit, anchor, caret, text)? {
+            return Ok(());
+        }
+        for (at, ch) in (now_ns..).step_by(1_000).zip(text.chars()) {
+            let scalar = ch as u32;
+            let events = self.step(at, &BloodInput::Text { scalar, mods: 0 })?;
+            self.requeue_events(events);
+        }
+        Ok(())
     }
 
     /// Update active OS IME preedit composition on the focused Blood field.
@@ -340,45 +562,50 @@ impl BridgeSession {
         cursor_start: u32,
         cursor_end: u32,
     ) -> Result<bool, BridgeError> {
-        let ok =
+        self.check_alive()?;
+        let done =
             self.transport
-                .set_preedit(self.handle, text.as_bytes(), cursor_start, cursor_end)?;
+                .set_preedit(self.handle, text.as_bytes(), cursor_start, cursor_end);
+        let ok = self.track(done)?;
         if ok {
-            self.now_ns = self.now_ns.saturating_add(1_000_000);
-            self.step_wire(self.now_ns, 0, 0, 0, 0)?;
+            self.refresh()?;
         }
         Ok(ok)
     }
 
     /// Clear active OS IME preedit composition.
     pub fn clear_preedit(&mut self) -> Result<bool, BridgeError> {
-        let ok = self.transport.clear_preedit(self.handle)?;
+        self.check_alive()?;
+        let done = self.transport.clear_preedit(self.handle);
+        let ok = self.track(done)?;
         if ok {
-            self.now_ns = self.now_ns.saturating_add(1_000_000);
-            self.step_wire(self.now_ns, 0, 0, 0, 0)?;
+            self.refresh()?;
         }
         Ok(ok)
     }
 
     /// Push OS clipboard text into Blood (call prior to paste shortcuts).
     pub fn set_clipboard(&mut self, text: &str) -> Result<bool, BridgeError> {
-        self.transport.set_clipboard(self.handle, text.as_bytes())
+        self.check_alive()?;
+        let done = self.transport.set_clipboard(self.handle, text.as_bytes());
+        self.track(done)
     }
 
     /// Take pending clipboard text written by Blood (copy/cut), retrying with an exact buffer if needed.
     pub fn take_clipboard(&mut self) -> Result<Option<String>, BridgeError> {
+        self.check_alive()?;
         let mut buf = vec![0u8; 65_536];
-        let n = self.transport.take_clipboard(self.handle, &mut buf)?;
+        let done = self.transport.take_clipboard(self.handle, &mut buf);
+        let mut n = self.track(done)?;
         if n == 0 {
             return Ok(None);
         }
-        if n > buf.len() && n <= 16 * 1024 * 1024 {
+        if n > buf.len() {
             buf.resize(n, 0);
-            let n2 = self.transport.take_clipboard(self.handle, &mut buf)?;
-            buf.truncate(n2.min(buf.len()));
-        } else {
-            buf.truncate(n.min(buf.len()));
+            let done = self.transport.take_clipboard(self.handle, &mut buf);
+            n = self.track(done)?;
         }
+        buf.truncate(n);
         Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
     }
 
@@ -387,33 +614,88 @@ impl BridgeSession {
         self.rpc_with_capacity(op, request, 65_536)
     }
 
-    /// Invoke a typed Mode A / Mode B binary RPC with an explicit reply buffer capacity.
+    /// Invoke a typed Mode A / Mode B binary RPC with an explicit initial reply buffer.
     ///
-    /// Returns [`BridgeError::ReplyTooLarge`] if Blood reports a required byte length exceeding
-    /// `reply_capacity` instead of silently truncating the reply.
+    /// A longer reply is fetched with a second call, without repeating the operation. Only a
+    /// module without `blood_bridge_read_reply` fails with [`BridgeError::ReplyTooLarge`].
     pub fn rpc_with_capacity(
         &mut self,
         op: u32,
         request: &[u8],
         reply_capacity: usize,
     ) -> Result<Vec<u8>, BridgeError> {
+        self.check_alive()?;
+        self.advance_clock();
         let mut reply = vec![0u8; reply_capacity];
         let mut raw_hdr = [0u32; HEADER_WORDS];
-        let n = self
-            .transport
-            .dispatch_rpc(self.handle, op, request, &mut reply, &mut raw_hdr)?;
+        let done = self.transport.dispatch_rpc(
+            self.handle,
+            self.now_ns,
+            op,
+            request,
+            &mut reply,
+            &mut raw_hdr,
+        );
+        let n = self.track(done)?;
         if raw_hdr[0] == BRIDGE_ABI_VERSION {
             self.ingest_header(&raw_hdr);
         }
         if n > reply.len() {
-            return Err(BridgeError::ReplyTooLarge {
-                op,
-                needed: n,
-                capacity: reply.len(),
-            });
+            let capacity = reply.len();
+            reply.resize(n, 0);
+            if self.transport.read_reply(self.handle, &mut reply) != n {
+                return Err(BridgeError::ReplyTooLarge {
+                    op,
+                    needed: n,
+                    capacity,
+                });
+            }
         }
         reply.truncate(n);
         Ok(reply)
+    }
+
+    /// Start background RPC `op` on a new thread, which calls `on_done` when it ends. Generated
+    /// clients wrap this as `start_*`.
+    pub fn start_background<R>(
+        &self,
+        op: u32,
+        request: Vec<u8>,
+        on_done: impl FnOnce() + Send + 'static,
+    ) -> Result<BackgroundCall<R>, BridgeError> {
+        let transport = Arc::clone(&self.transport);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("blood-rpc-{op}"))
+            .spawn(move || {
+                let _ = tx.send(transport.run_background(op, &request));
+                on_done();
+            })
+            .map_err(|_| BridgeError::CallFailed("start a background thread"))?;
+        Ok(BackgroundCall {
+            op,
+            rx,
+            result: None,
+            _reply: PhantomData,
+        })
+    }
+
+    /// Wait for `call`, let the module apply its reply, and return the reply bytes. Generated
+    /// clients wrap this as `finish_*`.
+    pub fn finish_background<R>(
+        &mut self,
+        call: BackgroundCall<R>,
+    ) -> Result<Vec<u8>, BridgeError> {
+        let op = call.op;
+        let reply = call.wait()?;
+        self.rpc(op, &reply)?;
+        Ok(reply)
+    }
+
+    /// Step without input, to see what another call changed.
+    fn refresh(&mut self) -> Result<(), BridgeError> {
+        self.advance_clock();
+        self.step_wire(self.now_ns, 0, 0, 0, 0)
     }
 
     fn step_wire(
@@ -424,9 +706,12 @@ impl BridgeSession {
         a: i32,
         b: i32,
     ) -> Result<(), BridgeError> {
+        self.check_alive()?;
         let mut raw_hdr = [0u32; HEADER_WORDS];
-        self.transport
-            .step(self.handle, now_ns, kind, mods, a, b, &mut raw_hdr)?;
+        let done = self
+            .transport
+            .step(self.handle, now_ns, kind, mods, a, b, &mut raw_hdr);
+        self.track(done)?;
         self.ingest_header(&raw_hdr);
         Ok(())
     }
@@ -434,8 +719,18 @@ impl BridgeSession {
     fn ingest_header(&mut self, raw_hdr: &[u32; HEADER_WORDS]) {
         let hdr = BridgeHeader::from_words(raw_hdr);
         self.header = hdr;
+        // An operation that changes nothing answers with the frame of the step before it.
+        if hdr.frame_seq != 0 && hdr.frame_seq == self.frame.header.frame_seq {
+            Arc::make_mut(&mut self.frame).header = hdr;
+        } else {
+            self.read_frame(&hdr);
+        }
+        self.read_pixels(&hdr);
+        self.read_events(&hdr);
+    }
 
-        // Read POD frame planes (always available, fast even alongside Tier 1 pixels for a11y/slots).
+    /// Read the vector planes, which also come with pixels, for accessibility and slots.
+    fn read_frame(&mut self, hdr: &BridgeHeader) {
         let quads = self.read_quads(hdr.quads as usize);
         let tris = self.read_tris(hdr.tris as usize);
         let strokes = self.read_strokes(hdr.strokes as usize);
@@ -449,7 +744,7 @@ impl BridgeSession {
         self.frame = Arc::new(Frame {
             width: self.width,
             height: self.height,
-            header: hdr,
+            header: *hdr,
             quads,
             tris,
             strokes,
@@ -460,8 +755,10 @@ impl BridgeSession {
             names,
             slots,
         });
+    }
 
-        // Read Tier 1 GPU pixels only when `pixel_seq` advances (or initial fetch).
+    /// Copy the GPU pixels when they changed.
+    fn read_pixels(&mut self, hdr: &BridgeHeader) {
         if hdr.gpu_pixels_ready() {
             let seq = if hdr.pixel_seq != 0 {
                 hdr.pixel_seq
@@ -482,16 +779,17 @@ impl BridgeSession {
                         height: hdr.pixel_h,
                         format: fmt,
                         bytes,
-                        frame_seq: seq,
+                        frame_seq: self.pixel_epoch.wrapping_add(seq),
                     }));
                 }
             }
-        } else if self.tier == RenderTier::VectorPod {
+        } else if hdr.flags & FLAG_QUIT == 0 {
+            // The vector planes show what is there now, for example after the GPU was lost.
             self.pixels = None;
-            self.last_pixel_seq = 0;
         }
+    }
 
-        // Drain events non-destructively into pending_events.
+    fn read_events(&mut self, hdr: &BridgeHeader) {
         if hdr.events > 0
             && let Some(meta_len) = (hdr.events as usize).checked_mul(EVENT_STRIDE_U32)
         {
@@ -716,6 +1014,10 @@ impl BridgeSession {
                 value_len: u[uo + 3],
                 role: u[uo + 4],
                 flags: u[uo + 5],
+                id: u64::from(u[uo + 6]) | (u64::from(u[uo + 7]) << 32),
+                parent: u64::from(u[uo + 8]) | (u64::from(u[uo + 9]) << 32),
+                pos_in_set: u[uo + 10],
+                set_size: u[uo + 11],
             });
         }
         out
@@ -752,6 +1054,38 @@ impl BridgeSession {
         out
     }
 }
+
+/// A background RPC in progress. `R` is the reply type a generated `finish_*` returns.
+pub struct BackgroundCall<R> {
+    op: u32,
+    rx: mpsc::Receiver<Result<Vec<u8>, BridgeError>>,
+    result: Option<Result<Vec<u8>, BridgeError>>,
+    _reply: PhantomData<fn() -> R>,
+}
+
+impl<R> BackgroundCall<R> {
+    /// Whether the reply has arrived, so finishing the call will not wait. True inside and
+    /// after `on_done`.
+    pub fn is_finished(&mut self) -> bool {
+        if self.result.is_none() {
+            self.result = match self.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(BACKGROUND_DIED)),
+            };
+        }
+        self.result.is_some()
+    }
+
+    fn wait(self) -> Result<Vec<u8>, BridgeError> {
+        match self.result {
+            Some(result) => result,
+            None => self.rx.recv().unwrap_or(Err(BACKGROUND_DIED)),
+        }
+    }
+}
+
+const BACKGROUND_DIED: BridgeError = BridgeError::CallFailed("blood_bridge_run_background");
 
 /// Deterministic in-memory mock transport for unit testing host adapters without a cdylib.
 #[derive(Default)]
@@ -986,6 +1320,7 @@ impl BridgeTransport for MockTransport {
     fn dispatch_rpc(
         &self,
         _handle: u64,
+        _now_ns: u64,
         op: u32,
         req: &[u8],
         reply_out: &mut [u8],
@@ -1088,6 +1423,12 @@ impl BridgeTransport for MockTransport {
             out_u32[uo + 3] = a.value_len;
             out_u32[uo + 4] = a.role;
             out_u32[uo + 5] = a.flags;
+            out_u32[uo + 6] = a.id as u32;
+            out_u32[uo + 7] = (a.id >> 32) as u32;
+            out_u32[uo + 8] = a.parent as u32;
+            out_u32[uo + 9] = (a.parent >> 32) as u32;
+            out_u32[uo + 10] = a.pos_in_set;
+            out_u32[uo + 11] = a.set_size;
         }
         n
     }
@@ -1243,6 +1584,23 @@ mod tests {
     }
 
     #[test]
+    fn pixels_go_when_the_gpu_does_and_come_back() {
+        let mock = MockTransport::new();
+        mock.set_pixels(1, 1, PixelFormat::Bgra8, vec![10, 20, 30, 255]);
+        let transport = Arc::clone(&mock) as Arc<dyn BridgeTransport>;
+        let mut session =
+            BridgeSession::open(transport, 64.0, 64.0, 1.0, RenderTier::GpuPixels, &[]).unwrap();
+        let before = session.pixels().expect("pixels").frame_seq;
+        let lost = mock.state.lock().unwrap().pixels.take();
+        session.step(2_000_000, &BloodInput::Tick).unwrap();
+        assert!(session.pixels().is_none(), "a picture of an earlier frame");
+        mock.state.lock().unwrap().pixels = lost;
+        session.step(3_000_000, &BloodInput::Tick).unwrap();
+        let after = session.pixels().expect("pixels again").frame_seq;
+        assert_ne!(after, before, "hosts see that it changed");
+    }
+
+    #[test]
     fn mock_transport_set_a11y_populates_frame_nodes_and_names() {
         let mock = MockTransport::new();
         mock.set_a11y(
@@ -1255,6 +1613,8 @@ mod tests {
                 value_len: 5,
                 role: 8,
                 flags: 1,
+                id: 0x1_0000_0002,
+                ..A11yNode::default()
             }],
         );
         let session = BridgeSession::open(
@@ -1273,6 +1633,7 @@ mod tests {
         assert_eq!(frame.a11y[0].rect, [12.0, 24.0, 180.0, 32.0]);
         assert_eq!(frame.a11y[0].role, 8);
         assert_eq!(frame.a11y[0].flags, 1);
+        assert_eq!(frame.a11y[0].id, 0x1_0000_0002);
         assert_eq!(frame.a11y[0].label(&frame.names), "Filter");
         assert_eq!(frame.a11y[0].value(&frame.names), "alpha");
     }

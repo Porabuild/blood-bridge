@@ -16,7 +16,11 @@
 //!   `Window::on_next_frame` animation stepping (`Wakeup::Idle` = 0% idle CPU),
 //!   window-level `DispatchPhase::Capture` pointer capture, clipboard sync, and
 //!   host-owned `NativeSlot` mounting.
+//! - **Accessibility**: Blood's whole tree as AccessKit nodes, with focus, press, and
+//!   set-value actions. It costs nothing until assistive technology connects.
 
+mod a11y;
+mod composition;
 mod windows_font;
 
 pub use blood_bridge as bridge;
@@ -30,9 +34,12 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::f32::consts::PI;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use composition::{Composition, Field};
 
 use blood_bridge::abi::{STROKE_ARC, STROKE_LINE, STROKE_QUAD};
 use blood_bridge::{ClipRect, Quad, Stroke, TextRun, Tri, keys, linear_premul_to_srgb_blend};
@@ -41,15 +48,18 @@ use gpui::{
     ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
     ElementInputHandler, EntityInputHandler, FillOptions, FillRule, FocusHandle, Focusable, Font,
     FontFeatures, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, LineCap, LineJoin, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, Point, Render, RenderImage,
-    Rgba, ScrollDelta, ScrollEvent, Size, StrokeOptions, Style, TextAlign, TextRun as GpuiRun,
-    UTF16Selection, Window, bounds, canvas, deferred, div, linear_color_stop, linear_gradient,
-    point, prelude::*, px, size,
+    IntoElement, KeyDownEvent, Keystroke, LayoutId, LineCap, LineJoin, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, Point,
+    Render, RenderImage, Rgba, ScrollDelta, ScrollEvent, Size, StrokeOptions, Style, TextAlign,
+    TextRun as GpuiRun, UTF16Selection, Window, bounds, canvas, deferred, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
 use web_time::Instant;
+
+/// The buttons Blood knows.
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
 
 static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -102,11 +112,18 @@ pub const fn gpui_mods_to_blood(mods: Modifiers) -> u32 {
 
 /// Whether a GPUI [`KeyDownEvent`] represents printable text input (no shortcut
 /// modifiers, not a navigation/editing control key) that GPUI will also deliver
-/// via [`EntityInputHandler::replace_text_in_range`].
+/// via [`EntityInputHandler::replace_text_in_range`]. Option (macOS) and AltGr, which
+/// arrives as Ctrl+Alt elsewhere, type characters too.
 #[must_use]
 pub fn is_gpui_printable_key(ev: &KeyDownEvent) -> bool {
     let mods = ev.keystroke.modifiers;
-    if mods.control || mods.platform || mods.alt {
+    let types_text = if cfg!(target_os = "macos") {
+        mods.alt && !mods.control
+    } else {
+        // Without a character this is a shortcut.
+        mods.alt && mods.control && ev.keystroke.key_char.is_some()
+    };
+    if mods.platform || ((mods.control || mods.alt) && !types_text) {
         return false;
     }
     let key = ev.keystroke.key.as_str();
@@ -144,6 +161,29 @@ pub fn is_gpui_printable_key(ev: &KeyDownEvent) -> bool {
             .as_deref()
             .is_some_and(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
         || key.chars().count() == 1
+}
+
+fn gpui_button_to_blood(button: MouseButton) -> u32 {
+    match button {
+        MouseButton::Right => keys::BUTTON_RIGHT,
+        MouseButton::Middle => keys::BUTTON_MIDDLE,
+        _ => keys::BUTTON_LEFT,
+    }
+}
+
+/// Whether the host may want this key too: a shortcut other than those that edit text.
+fn is_host_chord(ev: &KeyDownEvent) -> bool {
+    let mods = ev.keystroke.modifiers;
+    let mut key = ev.keystroke.key.chars();
+    let letter = key.next().filter(|_| key.next().is_none());
+    (mods.platform || mods.control) && letter.is_some_and(|c| !keys::edits_text(c))
+}
+
+/// Whether the key is Tab (`Some(false)`) or Shift+Tab (`Some(true)`), which move the focus.
+fn tab_direction(key: &Keystroke) -> Option<bool> {
+    let mods = key.modifiers;
+    let plain = !(mods.control || mods.alt || mods.platform);
+    (key.key == "tab" && plain).then_some(mods.shift)
 }
 
 /// Translate a GPUI [`KeyDownEvent`] into a Blood `(key_code, mods)` pair.
@@ -327,9 +367,19 @@ pub struct BloodBridgeView {
     cached_image: Option<Arc<RenderImage>>,
     cached_image_seq: u32,
     retired_images: Vec<Arc<RenderImage>>,
-    marked_text: String,
-    marked_range_utf16: Option<Range<usize>>,
-    pointer_captured: bool,
+    composition: Composition,
+    /// The field that `composition` is in.
+    composing_in: u64,
+    /// Mouse buttons that went down in the view and are not up yet, one bit each.
+    held_buttons: u32,
+    /// The pointer is over the view itself, not only over a popup that reaches beyond it.
+    hovered: bool,
+    /// Whether Blood was last told that it has the keyboard.
+    told_focus: bool,
+    /// The key just pressed was Tab (false) or Shift+Tab (true), and the view had no focus.
+    tab_in: Option<bool>,
+    /// Follow the view's focus, the window's activation, and the Tab key, from the first render.
+    focus_subs: Vec<gpui::Subscription>,
     last_origin: Point<Pixels>,
     slot_builder: Option<SlotBuilder>,
     on_events: Option<EventHandler>,
@@ -355,15 +405,19 @@ impl BloodBridgeView {
         let mut this = Self {
             view_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             session,
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             clock_epoch: Instant::now(),
             now_ns: 1_000_000,
             cached_image: None,
             cached_image_seq: 0,
             retired_images: Vec::new(),
-            marked_text: String::new(),
-            marked_range_utf16: None,
-            pointer_captured: false,
+            composition: Composition::default(),
+            composing_in: 0,
+            held_buttons: 0,
+            hovered: false,
+            told_focus: false,
+            tab_in: None,
+            focus_subs: Vec::new(),
             last_origin: Point::default(),
             slot_builder: None,
             on_events: None,
@@ -461,6 +515,138 @@ impl BloodBridgeView {
         Ok(reply)
     }
 
+    /// Use the session directly, for example through a generated `RpcClient`, and then refresh
+    /// the view and deliver events as [`Self::rpc`] does.
+    pub fn with_session<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        f: impl FnOnce(&mut BridgeSession) -> R,
+    ) -> R {
+        let result = f(&mut self.session);
+        let events = self.session.drain_events();
+        self.after_step(events, window, cx);
+        result
+    }
+
+    /// Replace the text of field `id`, as assistive technology asks.
+    fn set_field_text(
+        &mut self,
+        id: u64,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let now_ns = self.monotonic_now_ns();
+        self.composition = Composition::default();
+        self.with_session(window, cx, |session| {
+            let _ = session.set_field_text(now_ns, id, text);
+        });
+    }
+
+    /// Whether keys go to the view. The focus can also be on one that the host no longer shows.
+    fn has_keyboard(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window) && self.focus_handle.is_rendered(window)
+    }
+
+    /// Tell Blood when the view gains or loses the keyboard. Losing it cancels a press.
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let focused = window.is_window_active() && self.has_keyboard(window);
+        if focused == self.told_focus {
+            return;
+        }
+        self.told_focus = focused;
+        if !focused {
+            self.held_buttons = 0;
+            self.unmark_text(window, cx);
+        }
+        let by_tab = self.tab_in.take();
+        let input = match by_tab.filter(|_| window.last_input_was_keyboard()) {
+            _ if !focused => BloodInput::Blur,
+            Some(reverse) => BloodInput::FocusByTab { reverse },
+            None => BloodInput::Focus,
+        };
+        let _ = self.dispatch_input(&input, window, cx);
+        // GPUI calls this while it draws, when it ignores that the view changed.
+        cx.defer_in(window, |_, _, cx| cx.notify());
+    }
+
+    /// Whether the last Tab goes on to the host. A lost module has nothing to stop at.
+    fn tab_leaves(&self) -> bool {
+        self.session.is_lost() || self.session.header().tab_left()
+    }
+
+    /// Give Blood the Tab key before the host's key bindings, which often move focus with it.
+    /// They, or `on_key_down`, get the ones that leave Blood.
+    fn intercept_tab(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.tab_in = None;
+        let Some(reverse) = tab_direction(key) else {
+            return;
+        };
+        if window.has_pending_keystrokes() {
+            // It may end a longer key binding of the host. If not, `on_key_down` gets it.
+            return;
+        }
+        if !self.has_keyboard(window) {
+            self.tab_in = Some(reverse);
+            return;
+        }
+        self.tab_in_blood(reverse, window, cx);
+        if !self.tab_leaves() {
+            cx.stop_propagation();
+        }
+    }
+
+    fn tab_in_blood(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.unmark_text(window, cx);
+        let mods = if reverse { keys::MOD_SHIFT } else { 0 };
+        let code = keys::KEY_TAB;
+        let _ = self.dispatch_input(&BloodInput::Key { code, mods }, window, cx);
+        if self.session.header().tab_left() {
+            // When nothing else takes the focus, Tab goes round inside Blood.
+            cx.defer_in(window, move |view, window, cx| {
+                if view.has_keyboard(window) && view.session.header().focus_id == 0 {
+                    let _ = view.dispatch_input(&BloodInput::FocusByTab { reverse }, window, cx);
+                }
+            });
+        }
+    }
+
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.focus_subs.is_empty() {
+            let handle = self.focus_handle.clone();
+            let (view, own) = (cx.weak_entity(), window.window_handle());
+            self.focus_subs = vec![
+                cx.intercept_keystrokes(move |ev, window, cx| {
+                    if window.window_handle() == own {
+                        let _ = view.update(cx, |view, cx| {
+                            view.intercept_tab(&ev.keystroke, window, cx);
+                        });
+                    }
+                }),
+                cx.on_focus(&handle, window, Self::sync_focus),
+                cx.on_blur(&handle, window, Self::sync_focus),
+                cx.observe_window_activation(window, Self::sync_focus),
+            ];
+        }
+    }
+
+    /// The pointer left the view: end hover, unless a press or an overlay still holds it.
+    fn on_hover(&mut self, hovered: &bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.hovered = *hovered;
+        self.end_hover(window, cx);
+    }
+
+    fn end_hover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.hovered || self.held_buttons != 0 {
+            return;
+        }
+        let (x, y) = self.local(window.mouse_position());
+        if !self.session.frame().popup_at(x, y) {
+            let _ = self.dispatch_input(&BloodInput::POINTER_AWAY, window, cx);
+        }
+    }
+
     /// Forward a [`BloodInput`] into Blood and synchronize GPUI `HostVTable` state.
     pub fn dispatch_input(
         &mut self,
@@ -469,7 +655,12 @@ impl BloodBridgeView {
         cx: &mut Context<'_, Self>,
     ) -> Result<Vec<BridgeEvent>, blood_bridge::BridgeError> {
         let now_ns = self.monotonic_now_ns();
-        let events = self.session.step(now_ns, input)?;
+        let stepped = self.session.step(now_ns, input);
+        if self.session.is_lost() {
+            // Observers of this view can look at `session().is_lost()`.
+            cx.notify();
+        }
+        let events = stepped?;
         self.after_step(events.clone(), window, cx);
         Ok(events)
     }
@@ -541,6 +732,10 @@ impl BloodBridgeView {
     ) {
         self.refresh_gpu_image_cache();
         self.flush_retired_images(window);
+        if self.session.header().focus_id != self.composing_in {
+            // Blood dropped it with the focus of its field.
+            self.composition = Composition::default();
+        }
 
         if self.session.header().clipboard_dirty()
             && let Ok(Some(copied)) = self.session.take_clipboard()
@@ -562,6 +757,12 @@ impl BloodBridgeView {
         cx.notify();
     }
 
+    /// A position in the window as Blood counts it, from the corner of the view.
+    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+        let at = position - self.last_origin;
+        (at.x.into(), at.y.into())
+    }
+
     fn on_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
@@ -569,18 +770,14 @@ impl BloodBridgeView {
         cx: &mut Context<'_, Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        self.pointer_captured = true;
-        let local_x = f32::from(ev.position.x - self.last_origin.x);
-        let local_y = f32::from(ev.position.y - self.last_origin.y);
-        let button = match ev.button {
-            MouseButton::Right => keys::BUTTON_RIGHT,
-            MouseButton::Middle => keys::BUTTON_MIDDLE,
-            _ => keys::BUTTON_LEFT,
-        };
+        self.unmark_text(window, cx);
+        let (x, y) = self.local(ev.position);
+        let button = gpui_button_to_blood(ev.button);
+        self.held_buttons |= 1 << button;
         let _ = self.dispatch_input(
             &BloodInput::PointerDown {
-                x: local_x,
-                y: local_y,
+                x,
+                y,
                 button,
                 mods: gpui_mods_to_blood(ev.modifiers),
             },
@@ -595,12 +792,11 @@ impl BloodBridgeView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let local_x = f32::from(ev.position.x - self.last_origin.x);
-        let local_y = f32::from(ev.position.y - self.last_origin.y);
+        let (x, y) = self.local(ev.position);
         let _ = self.dispatch_input(
             &BloodInput::PointerMove {
-                x: local_x,
-                y: local_y,
+                x,
+                y,
                 mods: gpui_mods_to_blood(ev.modifiers),
             },
             window,
@@ -609,18 +805,13 @@ impl BloodBridgeView {
     }
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.pointer_captured = false;
-        let local_x = f32::from(ev.position.x - self.last_origin.x);
-        let local_y = f32::from(ev.position.y - self.last_origin.y);
-        let button = match ev.button {
-            MouseButton::Right => keys::BUTTON_RIGHT,
-            MouseButton::Middle => keys::BUTTON_MIDDLE,
-            _ => keys::BUTTON_LEFT,
-        };
+        let (x, y) = self.local(ev.position);
+        let button = gpui_button_to_blood(ev.button);
+        self.held_buttons &= !(1 << button);
         let _ = self.dispatch_input(
             &BloodInput::PointerUp {
-                x: local_x,
-                y: local_y,
+                x,
+                y,
                 button,
                 mods: gpui_mods_to_blood(ev.modifiers),
             },
@@ -634,18 +825,30 @@ impl BloodBridgeView {
             ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
             ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
         };
-        let _ = self.dispatch_input(
-            &BloodInput::Scroll {
-                dx,
-                dy,
-                mods: gpui_mods_to_blood(ev.modifiers),
-            },
-            window,
-            cx,
-        );
+        let mods = gpui_mods_to_blood(ev.modifiers);
+        let _ = self.dispatch_input(&BloodInput::Scroll { dx, dy, mods }, window, cx);
+        // What Blood does not scroll, the content around the view can.
+        if self.session.header().scrolled() {
+            cx.stop_propagation();
+        }
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(reverse) = tab_direction(&ev.keystroke) {
+            if !self.tab_leaves() {
+                // `intercept_tab` left it to the host, which had no use for it.
+                self.tab_in_blood(reverse, window, cx);
+            }
+            if self.tab_leaves() {
+                if reverse {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         // When a Blood text field is focused, GPUI delivers printable non-shortcut text
         // via `EntityInputHandler::replace_text_in_range` (WM_CHAR / IME); skip it here so
         // typed characters are never inserted twice.
@@ -654,14 +857,19 @@ impl BloodBridgeView {
         }
         let is_paste = (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
             && ev.keystroke.key.eq_ignore_ascii_case("v");
-        if is_paste
-            && let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
-        {
-            let _ = self.session.set_clipboard(&text);
+        if is_paste {
+            // Without text there, Blood must not paste what was copied earlier.
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            let _ = self.session.set_clipboard(&text.unwrap_or_default());
         }
-        if let Some((code, mods)) = gpui_key_to_blood(ev) {
+        if let Some((code, mut mods)) = gpui_key_to_blood(ev) {
+            if ev.is_held {
+                mods |= keys::MOD_REPEAT;
+            }
             let _ = self.dispatch_input(&BloodInput::Key { code, mods }, window, cx);
+            if !is_host_chord(ev) {
+                cx.stop_propagation();
+            }
         }
     }
 }
@@ -673,6 +881,11 @@ impl Focusable for BloodBridgeView {
 }
 
 impl EntityInputHandler for BloodBridgeView {
+    /// Without a text field, keys go to Blood's controls and not to the input method.
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> bool {
+        self.session.ime_state().active || self.composition.is_active()
+    }
+
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -680,13 +893,12 @@ impl EntityInputHandler for BloodBridgeView {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<String> {
-        let total_u16 = self.marked_text.encode_utf16().count();
-        let end_u16 = range_utf16.end.min(total_u16);
-        let start_u16 = range_utf16.start.min(end_u16);
-        let start_b = utf16_to_utf8_offset(&self.marked_text, start_u16);
-        let end_b = utf16_to_utf8_offset(&self.marked_text, end_u16);
-        *adjusted_range = Some(start_u16..end_u16);
-        Some(self.marked_text[start_b..end_b].to_owned())
+        let ime = self.session.ime_state();
+        let frame = self.session.frame();
+        let field = Field::new(&ime, frame.focused_text());
+        let (text, range) = self.composition.read(range_utf16, &field)?;
+        *adjusted_range = Some(range);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -696,11 +908,9 @@ impl EntityInputHandler for BloodBridgeView {
         _cx: &mut Context<'_, Self>,
     ) -> Option<UTF16Selection> {
         let ime = self.session.ime_state();
-        let start = ime.sel_start as usize;
-        let end = ime.sel_end as usize;
         Some(UTF16Selection {
-            range: start..end,
-            reversed: false,
+            range: self.composition.selection(&Field::new(&ime, None)),
+            reversed: !self.composition.is_active() && ime.selection_caret < ime.selection_anchor,
         })
     }
 
@@ -709,15 +919,14 @@ impl EntityInputHandler for BloodBridgeView {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<Range<usize>> {
-        self.marked_range_utf16.clone()
+        self.composition.marked()
     }
 
+    /// End the composition and keep its text.
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.marked_text.clear();
-        self.marked_range_utf16 = None;
-        if self.session.clear_preedit().unwrap_or(false) {
-            let events = self.session.drain_events();
-            self.after_step(events, window, cx);
+        if self.composition.is_active() {
+            let text = self.composition.text.clone();
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -729,65 +938,52 @@ impl EntityInputHandler for BloodBridgeView {
         cx: &mut Context<'_, Self>,
     ) {
         let ime = self.session.ime_state();
-        if !ime.active && self.marked_text.is_empty() {
+        if !ime.active && !self.composition.is_active() {
             return;
         }
-        self.marked_text.clear();
-        self.marked_range_utf16 = None;
-        let _ = self.session.clear_preedit();
-        let now_ns = self.monotonic_now_ns();
-        let (anchor, caret) = match range_utf16 {
-            Some(r) => (r.start as u32, r.end as u32),
-            None => (ime.selection_anchor, ime.selection_caret),
+        let (anchor, caret) = {
+            let frame = self.session.frame();
+            let field = Field::new(&ime, frame.focused_text());
+            field.bytes(&self.composition.target(range_utf16, &field))
         };
-        let edited = self
-            .session
-            .edit(now_ns, EditOp::Commit, anchor, caret, text)
-            .unwrap_or(false);
-        if !edited {
-            let mut t = now_ns;
-            for ch in text.chars() {
-                let _ = self.session.step(
-                    t,
-                    &BloodInput::Text {
-                        scalar: ch as u32,
-                        mods: 0,
-                    },
-                );
-                t = t.saturating_add(1_000);
-            }
-        }
-        let events = self.session.drain_events();
-        self.after_step(events, window, cx);
+        self.composition = Composition::default();
+        let now_ns = self.monotonic_now_ns();
+        self.with_session(window, cx, |session| {
+            let _ = session.commit_text(now_ns, anchor, caret, text);
+        });
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range_utf16: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.marked_text = new_text.to_owned();
-        let u16_len = new_text.encode_utf16().count();
-        self.marked_range_utf16 = if u16_len == 0 { None } else { Some(0..u16_len) };
-        let (cs_b, ce_b) = new_selected_range_utf16
-            .map(|r| {
-                (
-                    utf16_to_utf8_offset(new_text, r.start) as u32,
-                    utf16_to_utf8_offset(new_text, r.end) as u32,
-                )
-            })
-            .unwrap_or((new_text.len() as u32, new_text.len() as u32));
-        if self
-            .session
-            .set_preedit(new_text, cs_b, ce_b)
-            .unwrap_or(false)
-        {
-            let events = self.session.drain_events();
-            self.after_step(events, window, cx);
+        let ime = self.session.ime_state();
+        if !ime.active {
+            return;
         }
+        let (old, new, select) = {
+            let frame = self.session.frame();
+            let field = Field::new(&ime, frame.focused_text());
+            let old = field.bytes(&self.composition.target(None, &field));
+            self.composition
+                .update(range_utf16, new_text, new_selected_range_utf16, &field);
+            let new = field.bytes(&self.composition.target(None, &field));
+            (old, new, self.composition.selected_bytes())
+        };
+        self.composing_in = self.session.header().focus_id;
+        let now_ns = self.monotonic_now_ns();
+        let text = self.composition.text.clone();
+        self.with_session(window, cx, |session| {
+            if new != old {
+                // Blood composes over its selection, so select what the OS wants replaced.
+                let _ = session.edit(now_ns, EditOp::Select, new.0, new.1, "");
+            }
+            let _ = session.set_preedit(&text, select.0, select.1);
+        });
     }
 
     fn bounds_for_range(
@@ -816,21 +1012,21 @@ impl EntityInputHandler for BloodBridgeView {
 
 impl Render for BloodBridgeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let mut resized = false;
+        self.watch_focus(window, cx);
         if self.fit_viewport && !self.use_intrinsic_measure {
             let vp = window.viewport_size();
             let vp_w = f32::from(vp.width).floor().max(1.0);
             let vp_h = f32::from(vp.height).floor().max(1.0);
             let cur = self.session.frame();
             if (cur.width - vp_w).abs() >= 1.0 || (cur.height - vp_h).abs() >= 1.0 {
-                resized = self.session.resize(vp_w, vp_h).is_ok();
+                // Not only the frame: a resize can also bring events and a new deadline.
+                let _ = self.resize(vp_w, vp_h, window, cx);
             }
         }
         self.refresh_gpu_image_cache();
         self.flush_retired_images(window);
-        // Self-start push-based animation ticking if Blood opened already animating or if a
-        // viewport resize triggered an animation before any pointer/key event invoked `after_step`.
-        if resized || (self.session.wakeup() != Wakeup::Idle && !self.wake.is_armed()) {
+        // Self-start push-based animation ticking if Blood opened already animating.
+        if self.session.wakeup() != Wakeup::Idle && !self.wake.is_armed() {
             self.schedule_wakeup(window, cx);
         }
         let frame = self.session.frame();
@@ -859,6 +1055,7 @@ impl Render for BloodBridgeView {
             intrinsic_size: size(px(measured_w), px(measured_h)),
             use_intrinsic_measure: self.use_intrinsic_measure,
             overlay_only: false,
+            a11y: a11y::Targets::default(),
         };
 
         let mut container = div()
@@ -870,14 +1067,24 @@ impl Render for BloodBridgeView {
             .w(px(measured_w))
             .h(px(measured_h))
             .track_focus(&self.focus_handle)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .role(gpui::Role::Group)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_hover(cx.listener(Self::on_hover))
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(paint_el);
+            .on_key_down(cx.listener(Self::on_key_down));
+        for button in BUTTONS {
+            container = container
+                .on_mouse_down(button, cx.listener(Self::on_mouse_down))
+                .on_mouse_up(button, cx.listener(Self::on_mouse_up));
+        }
+        if window.is_a11y_active() {
+            let (frame, targets) = (Arc::clone(&frame), Rc::clone(&paint_el.a11y));
+            let scale = window.scale_factor();
+            container = container.a11y_synthetic_children(move |builder| {
+                a11y::push_nodes(&frame, scale, builder, &targets);
+            });
+        }
+        container = container.child(paint_el);
 
         // Mount base NativeSlots inside Blood-computed clip rects.
         if let Some(builder) = self.slot_builder.clone() {
@@ -922,63 +1129,55 @@ impl Render for BloodBridgeView {
                     intrinsic_size: size(px(frame.width.max(1.0)), px(frame.height.max(1.0))),
                     use_intrinsic_measure: false,
                     overlay_only: true,
+                    a11y: a11y::Targets::default(),
                 };
                 overlay_wrap = overlay_wrap.child(overlay_paint);
             }
 
             // Clipped per-overlay-quad hit targets forward left/right pointer & scroll events
             // into Blood and stop propagation so underlying base NativeSlots never receive clicks.
-            for q in &frame.quads {
-                if !q.is_overlay() {
-                    continue;
-                }
-                let Some([qx, qy, qw, qh]) = clipped_quad_rect(&frame, q) else {
+            for (nth, q) in frame.quads.iter().filter(|q| q.is_overlay()).enumerate() {
+                let Some([qx, qy, qw, qh]) = q.clipped_bounds(&frame.clips) else {
                     continue;
                 };
-                overlay_wrap = overlay_wrap.child(
-                    div()
-                        .absolute()
-                        .left(px(qx))
-                        .top(px(qy))
-                        .w(px(qw))
-                        .h(px(qh))
+                let mut hit = div()
+                    .id(("blood-bridge-popup", nth))
+                    .absolute()
+                    .left(px(qx))
+                    .top(px(qy))
+                    .w(px(qw))
+                    .h(px(qh))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.on_mouse_move(ev, window, cx);
+                    }))
+                    .on_hover(cx.listener(|this, inside: &bool, window, cx| {
+                        if !inside {
+                            this.end_hover(window, cx);
+                        }
+                    }))
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.on_scroll(ev, window, cx);
+                    }));
+                for button in BUTTONS {
+                    hit = hit
                         .on_mouse_down(
-                            MouseButton::Left,
+                            button,
                             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.on_mouse_down(ev, window, cx);
                             }),
                         )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.on_mouse_down(ev, window, cx);
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.on_mouse_move(ev, window, cx);
-                        }))
                         .on_mouse_up(
-                            MouseButton::Left,
+                            button,
                             cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.on_mouse_up(ev, window, cx);
                             }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Right,
-                            cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.on_mouse_up(ev, window, cx);
-                            }),
-                        )
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.on_scroll(ev, window, cx);
-                        })),
-                );
+                        );
+                }
+                overlay_wrap = overlay_wrap.child(hit);
             }
 
             // Overlay NativeSlots sit above overlay hit blockers.
@@ -999,6 +1198,30 @@ impl Render for BloodBridgeView {
     }
 }
 
+/// Give the view every `E` of the window, before anything else, while a button is down in it.
+fn capture_pointer<E: gpui::MouseEvent>(
+    view: &gpui::Entity<BloodBridgeView>,
+    window: &mut Window,
+    handle: fn(&mut BloodBridgeView, &E, &mut Window, &mut Context<'_, BloodBridgeView>),
+) {
+    let view = view.downgrade();
+    window.on_mouse_event(move |ev: &E, phase, window, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        let taken = view.update(cx, |view, cx| {
+            let held = view.held_buttons != 0;
+            if held {
+                handle(view, ev, window, cx);
+            }
+            held
+        });
+        if taken.unwrap_or(false) {
+            cx.stop_propagation();
+        }
+    });
+}
+
 struct BloodBridgePaintElement {
     entity: gpui::Entity<BloodBridgeView>,
     focus: FocusHandle,
@@ -1008,6 +1231,7 @@ struct BloodBridgePaintElement {
     intrinsic_size: Size<Pixels>,
     use_intrinsic_measure: bool,
     overlay_only: bool,
+    a11y: a11y::Targets,
 }
 
 impl Element for BloodBridgePaintElement {
@@ -1093,36 +1317,21 @@ impl Element for BloodBridgePaintElement {
             window.set_cursor_style(self.cursor, hb);
         }
         if !self.overlay_only {
-            // Window-level pointer capture so drag/release outside bounds or over a NativeSlot
-            // always delivers PointerMove / PointerUp to Blood once without bubbling duplicates.
-            let weak_move = self.entity.downgrade();
-            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture {
-                    let mut handled = false;
-                    let _ = weak_move.update(cx, |this, cx| {
-                        if this.pointer_captured {
-                            this.on_mouse_move(ev, window, cx);
-                            handled = true;
+            a11y::listen(&self.a11y, &self.entity.downgrade(), window);
+            // While a button is down, the pointer belongs to Blood wherever it goes, and only to it.
+            capture_pointer(&self.entity, window, BloodBridgeView::on_mouse_move);
+            capture_pointer(&self.entity, window, BloodBridgeView::on_mouse_up);
+            // A popup closes when the user presses the host's own content, which still gets the
+            // press.
+            let weak_down = self.entity.downgrade();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && !bounds.contains(&ev.position) {
+                    let _ = weak_down.update(cx, |this, cx| {
+                        let (x, y) = this.local(ev.position);
+                        if this.session.frame().press_closes_popup(x, y) {
+                            let _ = this.dispatch_input(&BloodInput::PressOutside, window, cx);
                         }
                     });
-                    if handled {
-                        cx.stop_propagation();
-                    }
-                }
-            });
-            let weak_up = self.entity.downgrade();
-            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture {
-                    let mut handled = false;
-                    let _ = weak_up.update(cx, |this, cx| {
-                        if this.pointer_captured {
-                            this.on_mouse_up(ev, window, cx);
-                            handled = true;
-                        }
-                    });
-                    if handled {
-                        cx.stop_propagation();
-                    }
                 }
             });
             window.handle_input(
@@ -1149,7 +1358,7 @@ impl Element for BloodBridgePaintElement {
                     if !q.is_overlay() {
                         continue;
                     }
-                    let Some([qx, qy, qw, qh]) = clipped_quad_rect(&self.frame, q) else {
+                    let Some([qx, qy, qw, qh]) = q.clipped_bounds(&self.frame.clips) else {
                         continue;
                     };
                     let sub_bounds = gpui::bounds(
@@ -1183,24 +1392,6 @@ impl Element for BloodBridgePaintElement {
         // Tier 2: Native GPUI vector painting.
         paint_frame_layer(bounds.origin, &self.frame, self.overlay_only, window, cx);
     }
-}
-
-fn clipped_quad_rect(frame: &Frame, q: &Quad) -> Option<[f32; 4]> {
-    let [qx, qy, qw, qh] = q.rect;
-    if qw <= 0.0 || qh <= 0.0 {
-        return None;
-    }
-    if let Some([cx, cy, cw, ch]) = q.effective_clip(&frame.clips) {
-        let x0 = qx.max(cx);
-        let y0 = qy.max(cy);
-        let x1 = (qx + qw).min(cx + cw);
-        let y1 = (qy + qh).min(cy + ch);
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        return Some([x0, y0, x1 - x0, y1 - y0]);
-    }
-    Some([qx, qy, qw, qh])
 }
 
 /// Paint a standalone Tier 2 POD [`Frame`] onto a GPUI [`canvas`] element.
@@ -1787,9 +1978,6 @@ fn paint_quad(origin: Point<Pixels>, frame: &Frame, q: &Quad, window: &mut Windo
     } else {
         None
     };
-    if !has_fill && !has_shadow && ring.is_none() {
-        return;
-    }
     let draw = |window: &mut Window| {
         if has_shadow {
             window.paint_drop_shadows(
@@ -2527,16 +2715,20 @@ fn mount_native_slot(slot: &NativeSlotRect, child: AnyElement) -> Option<AnyElem
         inner = inner.rounded_bl(px(slot.radii[3]));
     }
 
+    let mut outer = div();
+    for button in BUTTONS {
+        outer = outer
+            .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
+    }
     Some(
-        div()
+        outer
             .absolute()
             .left(px(cx))
             .top(px(cy))
             .w(px(cw))
             .h(px(ch))
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_key_down(|_, _, cx| cx.stop_propagation())
