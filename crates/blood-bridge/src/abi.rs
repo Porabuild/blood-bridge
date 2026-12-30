@@ -103,6 +103,40 @@ pub mod keys {
     pub const BUTTON_RIGHT: u32 = 1;
     pub const BUTTON_MIDDLE: u32 = 2;
 
+    pub const WHEEL_PHASE_NONE: u32 = 0;
+    pub const WHEEL_PHASE_MAY_BEGIN: u32 = 1;
+    pub const WHEEL_PHASE_BEGAN: u32 = 2;
+    pub const WHEEL_PHASE_CHANGED: u32 = 3;
+    pub const WHEEL_PHASE_STATIONARY: u32 = 4;
+    pub const WHEEL_PHASE_ENDED: u32 = 5;
+    pub const WHEEL_PHASE_CANCELLED: u32 = 6;
+    pub const WHEEL_PHASE_SHIFT: u32 = 16;
+    pub const WHEEL_MOMENTUM_SHIFT: u32 = 19;
+    pub const WHEEL_PHASE_MASK: u32 = 0x7 << WHEEL_PHASE_SHIFT;
+    pub const WHEEL_MOMENTUM_MASK: u32 = 0x7 << WHEEL_MOMENTUM_SHIFT;
+    pub const WHEEL_PRECISE: u32 = 1 << 22;
+    pub const WHEEL_NOTCH: u32 = 1 << 23;
+    pub const WHEEL_PAGE: u32 = 1 << 24;
+
+    /// Pack `EV_SCROLL` keyboard modifiers (`bits 0..4`) with Blood `0.0.28` wheel gesture
+    /// phases and source flags (`bits 16..24`).
+    #[must_use]
+    pub const fn pack_wheel_mods(
+        mods: u32,
+        phase: u32,
+        momentum_phase: u32,
+        precise: bool,
+        notch: bool,
+        page: bool,
+    ) -> u32 {
+        (mods & 0xFFFF)
+            | ((phase & 0x7) << WHEEL_PHASE_SHIFT)
+            | ((momentum_phase & 0x7) << WHEEL_MOMENTUM_SHIFT)
+            | if precise { WHEEL_PRECISE } else { 0 }
+            | if notch { WHEEL_NOTCH } else { 0 }
+            | if page { WHEEL_PAGE } else { 0 }
+    }
+
     pub const KEY_TAB: u32 = 9;
     pub const KEY_ENTER: u32 = 13;
     pub const KEY_ESCAPE: u32 = 27;
@@ -1581,6 +1615,41 @@ mod tests {
         assert_ne!(
             scrim.fill_srgb_blended(true),
             scrim.fill_srgb_blended(false)
+        );
+    }
+
+    #[test]
+    fn wheel_mod_packing_matches_blood_0_0_28_bit_layout() {
+        assert_eq!(keys::WHEEL_PHASE_MASK, 0x0007_0000);
+        assert_eq!(keys::WHEEL_MOMENTUM_MASK, 0x0038_0000);
+        assert_eq!(keys::WHEEL_PRECISE, 1 << 22);
+        assert_eq!(keys::WHEEL_NOTCH, 1 << 23);
+        assert_eq!(keys::WHEEL_PAGE, 1 << 24);
+
+        let packed = keys::pack_wheel_mods(
+            keys::MOD_SHIFT | keys::MOD_CTRL | 0xFFFF_0000,
+            keys::WHEEL_PHASE_BEGAN,
+            keys::WHEEL_PHASE_CANCELLED,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(packed & 0xFFFF, keys::MOD_SHIFT | keys::MOD_CTRL);
+        assert_eq!(
+            (packed & keys::WHEEL_PHASE_MASK) >> keys::WHEEL_PHASE_SHIFT,
+            keys::WHEEL_PHASE_BEGAN
+        );
+        assert_eq!(
+            (packed & keys::WHEEL_MOMENTUM_MASK) >> keys::WHEEL_MOMENTUM_SHIFT,
+            keys::WHEEL_PHASE_CANCELLED
+        );
+        assert_ne!(packed & keys::WHEEL_PRECISE, 0);
+        assert_eq!(packed & keys::WHEEL_NOTCH, 0);
+        assert_ne!(packed & keys::WHEEL_PAGE, 0);
+
+        assert_eq!(
+            keys::pack_wheel_mods(0, 0, 0, false, true, false),
+            keys::WHEEL_NOTCH
         );
     }
 }

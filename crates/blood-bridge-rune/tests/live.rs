@@ -44,11 +44,12 @@ fn open() -> Option<Runtime<App>> {
     open_page(1)
 }
 
-fn open_page(page: u32) -> Option<Runtime<App>> {
+fn open_page_with_init(page: u32, init: &[u8]) -> Option<Runtime<App>> {
     let path = std::env::var_os("BLOOD_BRIDGE_FIXTURE_LIB")?;
     let transport = Arc::new(DynamicTransport::load(path).expect("load the fixture"));
-    let mut session = BridgeSession::open(transport, 300.0, 200.0, 1.0, RenderTier::VectorPod, &[])
-        .expect("open a session");
+    let mut session =
+        BridgeSession::open(transport, 300.0, 200.0, 1.0, RenderTier::VectorPod, init)
+            .expect("open a session");
     session.rpc(OP_FORM, &page.to_le_bytes()).expect("page");
     let surface = RuneBridgeSurface::new(session, 1).with_input_method(true);
     let app = App {
@@ -60,6 +61,10 @@ fn open_page(page: u32) -> Option<Runtime<App>> {
     rt.hooks.on_ime = Some(|app, event, tx| app.surface.handle_ime(event, tx));
     rt.frame(0.0);
     Some(rt)
+}
+
+fn open_page(page: u32) -> Option<Runtime<App>> {
+    open_page_with_init(page, &[])
 }
 
 fn node(rt: &Runtime<App>, role: A11yRole) -> A11yNode {
@@ -259,6 +264,28 @@ fn the_host_gets_what_blood_does_not_use() {
     }
     rt.frame(0.02);
     assert_eq!(rt.state.chords, [Key::Command('n')], "Blood selects all");
+}
+
+#[test]
+fn notched_wheel_scroll_eases_and_hands_off_at_end() {
+    let Some(mut rt) = open_page_with_init(2, &[0, 0, 0, 0, 0, 1]) else {
+        return;
+    };
+    let row = rt.state.surface.frame().slots[0].rect;
+    let (x, y) = (row[0] + 5.0, row[1] + 5.0);
+    rt.pointer_move(x, y);
+    let mut wheel = |dy| {
+        rt.wheel_event(WheelEvent::new(0.0, dy).notch(true).at(x, y));
+        rt.frame(0.02);
+        (rt.state.wheels, rt.state.surface.wakeup())
+    };
+    let (wheels, wake) = wheel(-40.0);
+    assert_eq!(wheels, 0, "Blood eases the discrete notch");
+    assert_eq!(wake, blood_bridge_rune::Wakeup::Now);
+    let (wheels, _) = wheel(-900.0);
+    assert_eq!(wheels, 0, "Blood eases to its end");
+    let (wheels, _) = wheel(-40.0);
+    assert_eq!(wheels, 1, "then hands off to the page immediately");
 }
 
 /// The surface between two controls of the host.

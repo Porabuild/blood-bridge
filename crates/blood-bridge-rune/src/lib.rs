@@ -30,10 +30,10 @@ use blood_bridge::{
 };
 use rune::a11y::Action;
 use rune::{
-    A11yTextAction, Align, ClipboardContent, Color, Cursor, Drag, El, Family, Ime, Key, KeyEvent,
-    LineCap, LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerButton, PointerEvent,
-    Shape, Side, Spring, TextEdit, TextStyle, Transition, Tx, WakeKey, WheelEvent, canvas, el,
-    text, text_input,
+    A11yTextAction, Align, ClipboardContent, Color, Cursor, Drag, El, Family, GesturePhase, Ime,
+    Key, KeyEvent, LineCap, LineHeightMode, Mods, OverlayTarget, Phase, Pixels, PointerButton,
+    PointerEvent, Shape, Side, Spring, TextEdit, TextStyle, Transition, Tx, WakeKey, WheelEvent,
+    canvas, el, text, text_input,
 };
 
 /// Convert [`CursorKind`] into Rune's OS [`Cursor`].
@@ -81,6 +81,38 @@ pub const fn rune_mods_to_blood(mods: Mods) -> u32 {
         }
     }
     out
+}
+
+/// Convert a Rune [`WheelEvent`]'s modifiers, gesture phase, momentum, and source flags into
+/// Blood `0.0.28`'s `EV_SCROLL` `mods` bitfield (`ui.engine.WHEEL_*`).
+#[must_use]
+pub const fn rune_wheel_mods_to_blood(ev: &WheelEvent) -> u32 {
+    let base = rune_mods_to_blood(ev.mods);
+    let phase = match ev.phase {
+        GesturePhase::Began => keys::WHEEL_PHASE_BEGAN,
+        GesturePhase::Moved => keys::WHEEL_PHASE_CHANGED,
+        GesturePhase::Ended if ev.cancelled => keys::WHEEL_PHASE_CANCELLED,
+        GesturePhase::Ended => keys::WHEEL_PHASE_ENDED,
+    };
+    let precise = ev.precise || ev.touch;
+    let (direct_phase, momentum_phase) = if ev.momentum {
+        (keys::WHEEL_PHASE_NONE, phase)
+    } else if precise
+        || ev.cancelled
+        || matches!(ev.phase, GesturePhase::Began | GesturePhase::Ended)
+    {
+        (phase, keys::WHEEL_PHASE_NONE)
+    } else {
+        (keys::WHEEL_PHASE_NONE, keys::WHEEL_PHASE_NONE)
+    };
+    keys::pack_wheel_mods(
+        base,
+        direct_phase,
+        momentum_phase,
+        precise,
+        ev.notch && !precise,
+        ev.page,
+    )
 }
 
 /// Translate a Rune [`KeyEvent`] into one or more Blood `(key_code, mods)` pairs.
@@ -458,7 +490,7 @@ impl RuneBridgeSurface {
         let input = BloodInput::Scroll {
             dx: ev.dx,
             dy: ev.dy,
-            mods: rune_mods_to_blood(ev.mods),
+            mods: rune_wheel_mods_to_blood(ev),
         };
         self.dispatch_input(now_ns, &input, tx)
     }
@@ -3131,5 +3163,50 @@ mod tests {
             slot_x > 70.0 && slot_x < 109.0,
             "Host NativeSlot must retain Rune motion (interpolating 70 -> 110), got {slot_x}"
         );
+    }
+
+    #[test]
+    fn rune_wheel_mods_preserve_legacy_and_pack_0_0_28_flags() {
+        assert_eq!(rune_wheel_mods_to_blood(&WheelEvent::new(0.0, -36.0)), 0);
+        assert_eq!(
+            rune_wheel_mods_to_blood(&WheelEvent::new(0.0, -40.0).notch(true)),
+            keys::WHEEL_NOTCH
+        );
+        assert_eq!(
+            rune_wheel_mods_to_blood(&WheelEvent::new(0.0, -120.0).notch(true).page(true)),
+            keys::WHEEL_NOTCH | keys::WHEEL_PAGE
+        );
+
+        let precise_ev = WheelEvent::new(0.0, -12.0)
+            .precise(true)
+            .phase(GesturePhase::Began);
+        assert_eq!(
+            rune_wheel_mods_to_blood(&precise_ev),
+            keys::WHEEL_PRECISE | (keys::WHEEL_PHASE_BEGAN << keys::WHEEL_PHASE_SHIFT)
+        );
+
+        let momentum_ev = WheelEvent::new(0.0, -8.0)
+            .precise(true)
+            .momentum(true)
+            .phase(GesturePhase::Moved);
+        assert_eq!(
+            rune_wheel_mods_to_blood(&momentum_ev),
+            keys::WHEEL_PRECISE | (keys::WHEEL_PHASE_CHANGED << keys::WHEEL_MOMENTUM_SHIFT)
+        );
+
+        let cancelled_ev = WheelEvent::new(0.0, 0.0)
+            .precise(true)
+            .phase(GesturePhase::Ended)
+            .cancelled(true);
+        assert_eq!(
+            rune_wheel_mods_to_blood(&cancelled_ev),
+            keys::WHEEL_PRECISE | (keys::WHEEL_PHASE_CANCELLED << keys::WHEEL_PHASE_SHIFT)
+        );
+
+        // Precise takes precedence over notch if both are set.
+        let both_ev = WheelEvent::new(0.0, -10.0).precise(true).notch(true);
+        let both_mods = rune_wheel_mods_to_blood(&both_ev);
+        assert_ne!(both_mods & keys::WHEEL_PRECISE, 0);
+        assert_eq!(both_mods & keys::WHEEL_NOTCH, 0);
     }
 }

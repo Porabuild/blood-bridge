@@ -51,8 +51,8 @@ use gpui::{
     IntoElement, KeyDownEvent, Keystroke, LayoutId, LineCap, LineJoin, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, Point,
     Render, RenderImage, Rgba, ScrollDelta, ScrollEvent, Size, StrokeOptions, Style, TextAlign,
-    TextRun as GpuiRun, UTF16Selection, Window, bounds, canvas, deferred, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, size,
+    TextRun as GpuiRun, TouchPhase, UTF16Selection, Window, bounds, canvas, deferred, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
@@ -168,6 +168,45 @@ fn gpui_button_to_blood(button: MouseButton) -> u32 {
         MouseButton::Right => keys::BUTTON_RIGHT,
         MouseButton::Middle => keys::BUTTON_MIDDLE,
         _ => keys::BUTTON_LEFT,
+    }
+}
+
+/// Convert a GPUI [`ScrollEvent`] into Blood `0.0.28`'s `(dx, dy, mods)` scroll tuple,
+/// scaling line steps to Blood's native per-line point sizes and packing `keys::WHEEL_*` flags.
+#[must_use]
+pub fn gpui_scroll_to_blood(ev: &ScrollEvent) -> (f32, f32, u32) {
+    const LINE_STEP_PT: f32 = if cfg!(target_os = "windows") {
+        100.0 / 3.0
+    } else {
+        40.0
+    };
+    let base = gpui_mods_to_blood(ev.modifiers);
+    match ev.delta {
+        ScrollDelta::Pixels(p) => {
+            let phase = match ev.touch_phase {
+                TouchPhase::Started => keys::WHEEL_PHASE_BEGAN,
+                TouchPhase::Moved => keys::WHEEL_PHASE_CHANGED,
+                TouchPhase::Ended => keys::WHEEL_PHASE_ENDED,
+                TouchPhase::Cancelled => keys::WHEEL_PHASE_CANCELLED,
+            };
+            (
+                f32::from(p.x),
+                f32::from(p.y),
+                keys::pack_wheel_mods(base, phase, keys::WHEEL_PHASE_NONE, true, false, false),
+            )
+        }
+        ScrollDelta::Lines(p) => (
+            p.x * LINE_STEP_PT,
+            p.y * LINE_STEP_PT,
+            keys::pack_wheel_mods(
+                base,
+                keys::WHEEL_PHASE_NONE,
+                keys::WHEEL_PHASE_NONE,
+                false,
+                true,
+                false,
+            ),
+        ),
     }
 }
 
@@ -821,11 +860,7 @@ impl BloodBridgeView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let (dx, dy) = match ev.delta {
-            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-            ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
-        };
-        let mods = gpui_mods_to_blood(ev.modifiers);
+        let (dx, dy, mods) = gpui_scroll_to_blood(ev);
         let _ = self.dispatch_input(&BloodInput::Scroll { dx, dy, mods }, window, cx);
         // What Blood does not scroll, the content around the view can.
         if self.session.header().scrolled() {
@@ -3290,5 +3325,51 @@ mod tests {
         };
         assert!(!sched.on_timer_fired(gt));
         assert!(sched.on_next_frame_fired(g3));
+    }
+
+    #[test]
+    fn gpui_scroll_packs_pixel_phases_and_discrete_line_notches() {
+        for (touch_phase, expected_phase) in [
+            (TouchPhase::Started, keys::WHEEL_PHASE_BEGAN),
+            (TouchPhase::Moved, keys::WHEEL_PHASE_CHANGED),
+            (TouchPhase::Ended, keys::WHEEL_PHASE_ENDED),
+            (TouchPhase::Cancelled, keys::WHEEL_PHASE_CANCELLED),
+        ] {
+            let ev = ScrollEvent {
+                delta: ScrollDelta::Pixels(point(px(1.5), px(-12.0))),
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                touch_phase,
+                ..ScrollEvent::default()
+            };
+            let (dx, dy, mods) = gpui_scroll_to_blood(&ev);
+            assert_eq!((dx, dy), (1.5, -12.0));
+            assert_eq!(mods & keys::MOD_SHIFT, keys::MOD_SHIFT);
+            assert_eq!(
+                (mods & keys::WHEEL_PHASE_MASK) >> keys::WHEEL_PHASE_SHIFT,
+                expected_phase
+            );
+            assert_eq!(mods & keys::WHEEL_MOMENTUM_MASK, 0);
+            assert_ne!(mods & keys::WHEEL_PRECISE, 0);
+            assert_eq!(mods & keys::WHEEL_NOTCH, 0);
+        }
+
+        let line_step = if cfg!(target_os = "windows") {
+            100.0 / 3.0
+        } else {
+            40.0
+        };
+        let ev = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            ..ScrollEvent::default()
+        };
+        let (dx, dy, mods) = gpui_scroll_to_blood(&ev);
+        assert_eq!(dx, 0.0);
+        assert!((dy + line_step).abs() < 1e-4);
+        assert_eq!(mods, keys::WHEEL_NOTCH);
     }
 }
