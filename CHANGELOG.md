@@ -4,7 +4,7 @@ All notable changes to `blood-bridge` and `blood-bindgen` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-30
 
 ### Changed
 
