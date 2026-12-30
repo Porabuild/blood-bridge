@@ -32,6 +32,8 @@ pub struct GenerateArgs {
 pub enum Command {
     @cli.Command(help: "Generate or verify Blood and Rust bindings")
     Generate { args: GenerateArgs },
+    @cli.Command(help: "Create a project with a Blood module and a Rust host")
+    Init { args: InitArgs },
 }
 
 priv fn io_error(what: str, e: std.sys.IoError) -> BindgenError {
@@ -149,6 +151,10 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.St
         let cmd = cli.parse_versioned<Command>("blood-bindgen", VERSION, args)?
         match cmd {
             .Generate { args: options } => if generate(options)? { 0 } else { 1 }
+            .Init { args: options } => {
+                init(options)?
+                0
+            }
         }
     } catch {
         BindgenError { message } => {

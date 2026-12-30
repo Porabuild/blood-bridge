@@ -16,7 +16,8 @@
       "step": "step_fixture",
       "edit": "edit_fixture",
       "rpc": "rpc_fixture"
-    }
+    },
+    "provide": ["std.sys.Host"]
   },
   "enums": [
     {

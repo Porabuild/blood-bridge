@@ -115,6 +115,8 @@ pub struct ModuleDef {
     pub step: Option<str>
     pub edit: Option<str>
     pub rpc: Option<str>
+    /// Layers the exports provide to handlers and hooks, such as `std.sys.Host`.
+    pub provide: Vec<str>
 }
 
 /// Fully validated bridge schema. Emitters rely on every type name resolving and on records
@@ -219,6 +221,9 @@ priv struct RawModule {
     draw_gpu: Option<str> = .None
     session: str = "BridgeSession"
     hooks: RawHooks = RawHooks {}
+    // `provide` is a Blood keyword.
+    @std.Json(rename: "provide")
+    layers: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -708,7 +713,7 @@ priv fn parse_widget(
 /// what the export emitter defines itself.
 priv fn check_author_path(label: str, path: str) fails { BindgenError } {
     for part in path.split(".") { check_ident(label, part)? }
-    if path.starts_with("blood_bridge_") || path == STEP_FN || path == EDIT_FN || path == REPAINT_FN {
+    if path.starts_with("blood_bridge_") || path == STEP_FN || path == EDIT_FN {
         fail BindgenError { message: "$label uses a name reserved for generated code: '$path'" }
     }
 }
@@ -725,6 +730,13 @@ priv fn parse_module(mut n: Names, raw: RawModule) -> ModuleDef fails { BindgenE
     check_author_path("module.update", raw.update)?
     check_ident("module.session", raw.session)?
     n.claim_type(raw.session, "module.session")?
+    let layers: Set<str> = Set.new<str>()
+    for p in raw.layers {
+        for part in p.split(".") { check_ident("module.provide", part)? }
+        if p == "ui.WindowHost" || !layers.insert(p.clone()) {
+            fail BindgenError { message: "module.provide lists '$p', which is already provided" }
+        }
+    }
     ModuleDef {
         model: raw.model.clone()
         msg: raw.msg.clone()
@@ -737,6 +749,7 @@ priv fn parse_module(mut n: Names, raw: RawModule) -> ModuleDef fails { BindgenE
         step: check_hook("hooks.step", raw.hooks.step)?
         edit: check_hook("hooks.edit", raw.hooks.edit)?
         rpc: check_hook("hooks.rpc", raw.hooks.rpc)?
+        provide: raw.layers.clone()
     }
 }
 

@@ -14,7 +14,9 @@ use protocol_gen::{
 };
 
 fn main() {
-    let Ok(lib_path) = std::env::var("COUNTER_BRIDGE_LIB") else {
+    // A library named at run time wins over the one `--features live` built.
+    let built = option_env!("BLOOD_MODULE_COUNTER_DEMO").map(str::to_owned);
+    let Some(lib_path) = std::env::var("COUNTER_BRIDGE_LIB").ok().or(built) else {
         // Exercise generated codec round-trip even without a built cdylib.
         let sample = StateReply {
             count: 5,
@@ -22,7 +24,9 @@ fn main() {
         };
         let encoded = sample.to_bytes();
         assert_eq!(StateReply::from_bytes(&encoded), Some(sample));
-        println!("Codec round-trip OK. Set COUNTER_BRIDGE_LIB to run live against counter_demo.");
+        println!(
+            "Codec round-trip OK. Use --features live to build counter_demo and run against it."
+        );
         return;
     };
 

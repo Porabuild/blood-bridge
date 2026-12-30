@@ -17,6 +17,13 @@ priv struct FixtureModel {
     steps: u32 = 0
     edits: u32 = 0
     taps: u32 = 0
+    /// One bit per function that reached the clock its exports provide.
+    clocks: u32 = 0
+}
+
+/// Record that the caller holds `std.sys.Clock`, which only `module.provide` can give it.
+priv fn FixtureModel.used_clock(mut m: FixtureModel, bit: u32) needs { std.sys.Clock } {
+    if std.sys.Clock.now() > 0 { m.clocks = m.clocks | bit }
 }
 
 priv fn draw_fixture(m: FixtureModel, mut v: ui.View<FixtureMsg>) {
@@ -45,15 +52,18 @@ priv fn on_fixture(
     move cmds
 }
 
-priv fn create_fixture(width: f32, height: f32, scale: f32, init_payload: [u8]) -> FixtureSession {
+priv fn create_fixture(width: f32, height: f32, scale: f32, init_payload: [u8]) -> FixtureSession needs { std.sys.Clock } {
     let r = blood_bridge.BinReader.new()
     let dark = r.read_bool(init_payload) ?? false
     let host = blood_bridge.BridgeHost.open<FixtureMsg>(width, height, scale, true)
     host.configure(dark, scale, blood_bridge.TIER_VECTOR_POD)
-    FixtureSession { host: move host, model: FixtureModel { seed: r.read_u32(init_payload) ?? 0u32 } }
+    let model = FixtureModel { seed: r.read_u32(init_payload) ?? 0u32 }
+    model.used_clock(2)
+    FixtureSession { host: move host, model: move model }
 }
 
-priv fn configure_fixture(mut s: FixtureSession, cfg_payload: [u8]) {
+priv fn configure_fixture(mut s: FixtureSession, cfg_payload: [u8]) needs { std.sys.Clock } {
+    s.model.used_clock(4)
     let r = blood_bridge.BinReader.new()
     if r.read_u32(cfg_payload) is .Some(seed) {
         s.model.seed = seed
@@ -63,8 +73,9 @@ priv fn configure_fixture(mut s: FixtureSession, cfg_payload: [u8]) {
 
 priv fn step_fixture(
     mut s: FixtureSession, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut hdr_out: [u32],
-) -> u32 needs { ui.WindowHost } {
+) -> u32 needs { ui.WindowHost, std.sys.Clock } {
     s.model.steps += 1
+    s.model.used_clock(8)
     bridge_step(mut s, now_ns, kind, mods, a, b, mut hdr_out)
 }
 
@@ -77,10 +88,10 @@ priv fn edit_fixture(
     anchor: u32,
     caret: u32,
     data: [u8],
-    mut hdr_out: [u32],
-) -> u32 needs { ui.WindowHost } {
+) -> bool needs { std.sys.Clock } {
     s.model.edits += 1
-    bridge_edit(mut s, id, now_ns, basis, cmd, anchor, caret, data, mut hdr_out)
+    s.model.used_clock(1)
+    bridge_edit(mut s, id, now_ns, basis, cmd, anchor, caret, data)
 }
 
 priv fn rpc_fixture(
@@ -88,7 +99,8 @@ priv fn rpc_fixture(
     op: u32,
     req: [u8],
     mut reply: blood_bridge.BinWriter,
-) -> blood_bridge.RpcOutcome {
+) -> blood_bridge.RpcOutcome needs { std.sys.Clock } {
+    s.model.used_clock(16)
     if op == OP_COUNT_STEPS {
         reply.write_u32(s.model.steps)
         return .ReadOnly
@@ -104,7 +116,8 @@ priv fn handle_set_filter(
     mut m: FixtureModel,
     mut outbox: blood_bridge.EventOutbox,
     move args: SetFilterRequest,
-) -> SetFilterReply {
+) -> SetFilterReply needs { std.sys.Clock } {
+    m.used_clock(32)
     m.query = args.query
     emit_row_activated(mut outbox, 9u32, RowActivatedEvent {})
     SetFilterReply { total: args.limit ?? 0u32, matched: m.query.len().to_u32() }

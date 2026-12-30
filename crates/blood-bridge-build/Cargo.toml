@@ -1,0 +1,21 @@
+[package]
+name = "blood-bridge-build"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+repository = "https://github.com/Porabuild/blood-bridge"
+description = "build.rs helper that generates blood-bridge bindings and builds a Blood module for a Rust host"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

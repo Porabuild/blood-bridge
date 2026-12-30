@@ -121,3 +121,19 @@ test "the rpc hook gets only the operations no typed RPC claims" {
     assert peek(h, { s => s.model.steps }) == 2
     assert blood_bridge_destroy(h)
 }
+
+test "handlers and hooks reach the services listed in module.provide" {
+    let h = blood_bridge_create(320.0, 200.0, 2.0, blood_bridge.TIER_VECTOR_POD, payload(true, 7))
+    let hdr = [0u32; 48]
+    let rep = [0u8; 256]
+    let none: [u8; 0] = []
+    assert blood_bridge_configure(h, 0, 1.0, blood_bridge.TIER_VECTOR_POD, none)
+    let _ = blood_bridge_step(h, 1000000, 0, 0, 0, 0, mut hdr)
+    let _ = blood_bridge_edit(h, 12345, 2000000, 0, 0, 0, 0, none, mut hdr)
+    let _ = blood_bridge_dispatch_rpc(h, OP_COUNT_STEPS, none, mut rep, mut hdr)
+    let w = blood_bridge.BinWriter.new()
+    SetFilterRequest {}.encode(mut w)
+    let _ = blood_bridge_dispatch_rpc(h, RPC_SET_FILTER, w.bytes, mut rep, mut hdr)
+    assert peek(h, { s => s.model.clocks }) == 63
+    assert blood_bridge_destroy(h)
+}

@@ -34,22 +34,14 @@ priv fn bridge_step(mut s: BridgeSession, now_ns: u64, kind: u32, mods: u32, a: 
     blood_bridge.write_header(s.host.last_header, mut hdr_out)
 }
 
-/// Apply one text edit, then step. Returns 0 when the field refuses the edit.
-priv fn bridge_edit(mut s: BridgeSession, id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8], mut hdr_out: [u32]) -> u32 needs { ui.WindowHost } {
+/// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.
+priv fn bridge_edit(mut s: BridgeSession, id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
     let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())
     let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, draw_counter, { mut m, move msg, move cmds =>
         on_counter(mut m, mut outbox, move msg, move cmds)
     })
     s.host.outbox = move outbox
-    if !ok { return 0u32 }
-    bridge_step(mut s, now_ns, 0u32, 0u32, 0, 0, mut hdr_out)
-}
-
-/// Redraw after an RPC changed the model.
-priv fn bridge_repaint(mut s: BridgeSession, mut hdr_out: [u32]) needs { ui.WindowHost } {
-    s.host.invalidate()
-    let next_ns = s.host.last_now_ns + 1000000u64
-    let _ = bridge_step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out)
+    ok
 }
 
 @export("blood_bridge_abi_version")
@@ -105,7 +97,9 @@ pub fn blood_bridge_step(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32,
 pub fn blood_bridge_edit(handle: u64, id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8], mut hdr_out: [u32]) -> u32 {
     let .Some(s) = std.hot.try_box_take<BridgeSession>(handle) else { return 0u32 }
     defer { std.hot.box_put<BridgeSession>(handle, move s) }
-    provide { ui.WindowHost } { bridge_edit(mut s, id, now_ns, basis, cmd, anchor, caret, data, mut hdr_out) }
+    let ok = bridge_edit(mut s, id, now_ns, basis, cmd, anchor, caret, data)
+    if !ok { return 0u32 }
+    provide { ui.WindowHost } { bridge_step(mut s, now_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
 }
 
 @export("blood_bridge_set_preedit")
@@ -144,13 +138,17 @@ pub fn blood_bridge_dispatch_rpc(handle: u64, op: u32, req: [u8], mut reply_out:
     if op == RPC_INCREMENT {
         let .Some(args) = decode_increment_request(req) else { return 0u32 }
         let reply = handle_increment(mut s.model, mut s.host.outbox, move args)
-        provide { ui.WindowHost } { bridge_repaint(mut s, mut hdr_out) }
+        s.host.invalidate()
+        let next_ns = s.host.last_now_ns + 1000000u64
+        let _ = provide { ui.WindowHost } { bridge_step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
         return write_increment_reply(reply, mut reply_out)
     }
     if op == RPC_SET_LABEL {
         let .Some(args) = decode_set_label_request(req) else { return 0u32 }
         let reply = handle_set_label(mut s.model, mut s.host.outbox, move args)
-        provide { ui.WindowHost } { bridge_repaint(mut s, mut hdr_out) }
+        s.host.invalidate()
+        let next_ns = s.host.last_now_ns + 1000000u64
+        let _ = provide { ui.WindowHost } { bridge_step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out) }
         return write_set_label_reply(reply, mut reply_out)
     }
     if op == RPC_QUERY_STATE {

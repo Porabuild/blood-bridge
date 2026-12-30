@@ -218,10 +218,15 @@ name = "blood-bridge"
 version = "0.2.0"
 
 [[package]]
+name = "blood-bridge-build"
+version = "0.2.0"
+
+[[package]]
 name = "blood-bridge-counter-example"
 version = "0.2.0"
 dependencies = [
  "blood-bridge",
+ "blood-bridge-build",
 ]
 
 [[package]]

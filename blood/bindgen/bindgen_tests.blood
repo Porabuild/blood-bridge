@@ -145,6 +145,10 @@ test "module blocks are validated, and misspelled keys are refused" {
     assert module_refusal(", \"hooks\": {\"rpc\": \"blood_bridge_dispatch_rpc\"}").contains("reserved for generated code")
     assert module_refusal(", \"session\": \"PingReply\"").contains("collision")
     assert module_refusal(", \"session\": \"a.B\"").contains("module.session")
+    assert module_refusal(", \"provide\": [\"std.sys.Host\", \"app.Store\"]") == ""
+    assert module_refusal(", \"provide\": [\"std.sys.Host\", \"std.sys.Host\"]").contains("already provided")
+    assert module_refusal(", \"provide\": [\"ui.WindowHost\"]").contains("already provided")
+    assert module_refusal(", \"provide\": [\"a } b\"]").contains("module.provide")
     assert refusal("\"module\": {\"model\": \"M\"}", .None).contains("msg")
 }
 
@@ -178,11 +182,48 @@ test "--exports-out needs a module block and takes part in --check" {
         assert run(args) == 0u8
         let text = std.sys.Fs.read_text("/w/e.blood")?
         assert text.split("@export(").len() == 24
-        // Without RPCs nothing repaints, so the helper would be dead code.
-        assert !text.contains("bridge_repaint")
+        assert !text.contains("std.sys.Host")
         args.push("--check")
         assert run(args) == 0u8
         std.sys.write_text("/w/s.json", "{$HEAD, ${module.replace("\"on\"", "\"on_msg\"")}}")?
         assert run(args) == 1u8
+    }
+}
+
+test "init writes a project that --check accepts, and never overwrites one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert run(["init", "/w/my_app/"]) == 0u8
+        assert std.sys.Fs.read_text("/w/my_app/module/package.blood")?.contains("tag: \"v$VERSION\", path: \"blood/bridge\"")
+        assert std.sys.Fs.read_text("/w/my_app/src/main.rs")?.contains("env!(\"BLOOD_MODULE_MY_APP\")")
+        assert run([
+            "generate", "--check", "--schema", "/w/my_app/module/schema.json"
+            "--blood-out", "/w/my_app/module/protocol_gen.blood"
+            "--exports-out", "/w/my_app/module/exports_gen.blood"
+            "--rust-out", "/w/my_app/src/protocol_gen.rs"
+        ]) == 0u8
+        std.sys.write_text("/w/my_app/README.md", "mine")?
+        assert run(["init", "/w/my_app"]) == 2u8
+        assert std.sys.Fs.read_text("/w/my_app/README.md")? == "mine"
+        // One existing file is enough to stop before anything is written.
+        std.sys.Fs.make_dir_all("/w/other")?
+        std.sys.write_text("/w/other/README.md", "mine")?
+        assert run(["init", "/w/other"]) == 2u8
+        assert !std.sys.Fs.exists("/w/other/Cargo.toml")?
+    }
+}
+
+test "init replaces every placeholder and refuses unusable names" {
+    for f in project_files("demo", .Some("file:///tmp/x.git"), .Some("abc123"))? {
+        for word in ["@NAME@", "@URL@", "@ENV@", "@BLOOD_REF@", "@RUST_REF@"] { assert !f.text.contains(word) }
+        if f.path == "Cargo.toml" { assert f.text.contains("git = \"file:///tmp/x.git\", rev = \"abc123\"") }
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        for name in ["my-app", "ui", "std", "MyApp", "1st", "fn", "", "."] {
+            assert run(["init", "/w/x", "--name", name.clone()]) == 2u8
+        }
+        assert run(["init", "."]) == 2u8
+        assert run(["init", "/w/x", "--git-url", "a\"b"]) == 2u8
+        assert !std.sys.Fs.exists("/w/x/Cargo.toml")?
     }
 }

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/blood-bridge",
+    "crates/blood-bridge-build",
     "crates/blood-bridge-rune",
     "crates/blood-bridge-gpui",
     "examples/counter/rust",

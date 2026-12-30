@@ -7,10 +7,9 @@ namespace blood_bindgen
 /// Generated functions that `step` and `edit` hooks call for the standard behaviour.
 pub const STEP_FN: str = "bridge_step"
 pub const EDIT_FN: str = "bridge_edit"
-priv const REPAINT_FN: str = "bridge_repaint"
 
 priv const STEP_PARAMS: str = "now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut hdr_out: [u32]"
-priv const EDIT_PARAMS: str = "id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8], mut hdr_out: [u32]"
+priv const EDIT_PARAMS: str = "id: u64, now_ns: u64, basis: u64, cmd: u32, anchor: u32, caret: u32, data: [u8]"
 
 /// Emit one export that borrows the session behind `handle` for `body`.
 priv fn push_export(mut out: Vec<str>, m: ModuleDef, name: str, params: str, ret: str, body: Vec<str>) {
@@ -48,10 +47,14 @@ priv fn push_contract(mut out: Vec<str>, s: BridgeSchema, m: ModuleDef) {
         out.push("/// - `$f(mut s: ${m.session}, $STEP_PARAMS) -> u32 needs { ui.WindowHost }`, calling `$STEP_FN`")
     }
     if m.edit is .Some(f) {
-        out.push("/// - `$f(mut s: ${m.session}, $EDIT_PARAMS) -> u32 needs { ui.WindowHost }`, calling `$EDIT_FN`")
+        out.push("/// - `$f(mut s: ${m.session}, $EDIT_PARAMS) -> bool`, calling `$EDIT_FN`")
     }
     if m.rpc is .Some(f) {
         out.push("/// - `$f(mut s: ${m.session}, op: u32, req: [u8], mut reply: blood_bridge.BinWriter) -> blood_bridge.RpcOutcome`")
+    }
+    if !m.provide.is_empty() {
+        out.push("///")
+        out.push("/// Handlers and hooks may add `needs { .. }` for services of `${std.text.join(m.provide, "`, `")}`.")
     }
 }
 
@@ -83,28 +86,39 @@ priv fn push_step(mut out: Vec<str>, m: ModuleDef) {
     out.push("")
 }
 
-priv fn push_edit(mut out: Vec<str>, m: ModuleDef, step: str) {
-    out.push("/// Apply one text edit, then step. Returns 0 when the field refuses the edit.")
-    out.push("priv fn $EDIT_FN(mut s: ${m.session}, $EDIT_PARAMS) -> u32 needs { ui.WindowHost } {")
+priv fn push_edit(mut out: Vec<str>, m: ModuleDef) {
+    out.push("/// Apply one text edit. Returns false when the field refuses it; the export steps afterwards.")
+    out.push("priv fn $EDIT_FN(mut s: ${m.session}, $EDIT_PARAMS) -> bool {")
     out.push("    let outbox = std.mem.replace(mut s.host.outbox, blood_bridge.EventOutbox.new())")
     out.push("    let ok = s.host.edit(mut s.model, id, now_ns, basis, cmd, anchor, caret, data, ${m.draw}, { mut m, move msg, move cmds =>")
     out.push("        ${m.update}(mut m, mut outbox, move msg, move cmds)")
     out.push("    })")
     out.push("    s.host.outbox = move outbox")
-    out.push("    if !ok { return 0u32 }")
-    out.push("    $step(mut s, now_ns, 0u32, 0u32, 0, 0, mut hdr_out)")
+    out.push("    ok")
     out.push("}")
     out.push("")
 }
 
-priv fn push_repaint(mut out: Vec<str>, m: ModuleDef, step: str) {
-    out.push("/// Redraw after an RPC changed the model.")
-    out.push("priv fn $REPAINT_FN(mut s: ${m.session}, mut hdr_out: [u32]) needs { ui.WindowHost } {")
-    out.push("    s.host.invalidate()")
-    out.push("    let next_ns = s.host.last_now_ns + 1000000u64")
-    out.push("    let _ = $step(mut s, next_ns, 0u32, 0u32, 0, 0, mut hdr_out)")
-    out.push("}")
-    out.push("")
+/// Call an author's function, with the module's services when it asks for any.
+priv fn author_call(m: ModuleDef, call: str) -> str {
+    if m.provide.is_empty() { return call.clone() }
+    "provide { ${std.text.join(m.provide, ", ")} } { $call }"
+}
+
+/// Step the surface. Only a `step` hook can use the module's services.
+priv fn step_call(m: ModuleDef, args: str) -> str {
+    let layers = "ui.WindowHost"
+    if m.step.is_some() {
+        for p in m.provide { layers.push(", $p") }
+    }
+    "provide { $layers } { ${m.step ?? STEP_FN}(mut s, $args, mut hdr_out) }"
+}
+
+/// Statements that redraw after an RPC changed the model.
+priv fn push_repaint(mut body: Vec<str>, m: ModuleDef, pad: str) {
+    body.push("${pad}s.host.invalidate()")
+    body.push("${pad}let next_ns = s.host.last_now_ns + 1000000u64")
+    body.push("${pad}let _ = ${step_call(m, "next_ns, 0u32, 0u32, 0, 0")}")
 }
 
 priv fn push_create(mut out: Vec<str>, m: ModuleDef) {
@@ -112,7 +126,7 @@ priv fn push_create(mut out: Vec<str>, m: ModuleDef) {
     out.push("@export(\"blood_bridge_create\")")
     out.push("pub fn blood_bridge_create(width: f32, height: f32, scale: f32, flags: u32, $init: [u8]) -> u64 {")
     if m.create is .Some(f) {
-        out.push("    let s = $f(width, height, scale, init_payload)")
+        out.push("    let s = ${author_call(m, "$f(width, height, scale, init_payload)")}")
     } else {
         out.push("    let s = ${m.session} {")
         out.push("        host: blood_bridge.BridgeHost.open<${m.msg}>(width, height, scale, false)")
@@ -139,7 +153,7 @@ priv fn push_destroy(mut out: Vec<str>, m: ModuleDef) {
 priv fn push_configure(mut out: Vec<str>, m: ModuleDef) {
     let cfg = if m.configure.is_some() { "cfg_payload" } else { "_cfg_payload" }
     let body: Vec<str> = ["s.host.configure(dark != 0u32, scale, tier)"]
-    if m.configure is .Some(f) { body.push("$f(mut s, cfg_payload)") }
+    if m.configure is .Some(f) { body.push(author_call(m, "$f(mut s, cfg_payload)")) }
     body.push("if s.host.tier != blood_bridge.TIER_GPU_PIXELS && s.host.gpu_win.is_some() {")
     body.push("    provide { ui.WindowHost } { s.host.close_gpu() }")
     body.push("}")
@@ -157,21 +171,24 @@ priv fn push_dispatch(mut out: Vec<str>, s: BridgeSchema, m: ModuleDef) {
         let tail = if args.is_empty() { "" } else { ", move args" }
         body.push("if op == RPC_${to_screaming_snake(r.name)} {")
         body.push("    let .Some($pattern) = decode_${snake}_request(req) else { return 0u32 }")
-        body.push("    let reply = handle_$snake($state$tail)")
-        body.push(if r.read_only {
-            "    let _ = s.host.write_current_header(mut hdr_out)"
+        body.push("    let reply = ${author_call(m, "handle_$snake($state$tail)")}")
+        if r.read_only {
+            body.push("    let _ = s.host.write_current_header(mut hdr_out)")
         } else {
-            "    provide { ui.WindowHost } { $REPAINT_FN(mut s, mut hdr_out) }"
-        })
+            push_repaint(mut body, m, "    ")
+        }
         body.push("    return write_${snake}_reply(reply, mut reply_out)")
         body.push("}")
     }
     if m.rpc is .Some(f) {
         body.push("let w = blood_bridge.BinWriter.new()")
-        body.push("match $f(mut s, op, req, mut w) {")
+        body.push("let outcome = ${author_call(m, "$f(mut s, op, req, mut w)")}")
+        body.push("match outcome {")
         body.push("    .Unhandled => { return 0u32 }")
         body.push("    .ReadOnly => { let _ = s.host.write_current_header(mut hdr_out) }")
-        body.push("    .Changed => { provide { ui.WindowHost } { $REPAINT_FN(mut s, mut hdr_out) } }")
+        body.push("    .Changed => {")
+        push_repaint(mut body, m, "        ")
+        body.push("    }")
         body.push("}")
         body.push("blood_bridge.write_reply(w.bytes.view_of(), mut reply_out)")
     } else {
@@ -187,8 +204,6 @@ priv fn push_read(mut out: Vec<str>, m: ModuleDef, name: str, params: str, args:
 
 /// Generate the 23 `blood_bridge_*` exports described by `m`, the schema's `module` block.
 pub fn generate_exports(s: BridgeSchema, m: ModuleDef) -> str {
-    let step = m.step ?? STEP_FN
-    let edit = m.edit ?? EDIT_FN
     let out: Vec<str> = [
         "// @generated by blood-bindgen. Do not edit manually."
         "/// Generated `blood_bridge_*` C-ABI exports for `${s.package}`."
@@ -203,10 +218,7 @@ pub fn generate_exports(s: BridgeSchema, m: ModuleDef) -> str {
     out.push("}")
     out.push("")
     push_step(mut out, m)
-    push_edit(mut out, m, step)
-    let repaints = m.rpc.is_some()
-    for r in s.rpcs { repaints = repaints || !r.read_only }
-    if repaints { push_repaint(mut out, m, step) }
+    push_edit(mut out, m)
 
     out.push("@export(\"blood_bridge_abi_version\")")
     out.push("pub fn blood_bridge_abi_version() -> u32 {")
@@ -218,10 +230,13 @@ pub fn generate_exports(s: BridgeSchema, m: ModuleDef) -> str {
     push_configure(mut out, m)
     push_export(mut out, m, "resize", "width: f32, height: f32", "bool", ["s.host.resize(width, height)", "true"])
     push_export(mut out, m, "step", STEP_PARAMS, "u32", [
-        "provide { ui.WindowHost } { $step(mut s, now_ns, kind, mods, a, b, mut hdr_out) }"
+        step_call(m, "now_ns, kind, mods, a, b")
     ])
-    push_export(mut out, m, "edit", EDIT_PARAMS, "u32", [
-        "provide { ui.WindowHost } { $edit(mut s, id, now_ns, basis, cmd, anchor, caret, data, mut hdr_out) }"
+    let edit = "${m.edit ?? EDIT_FN}(mut s, id, now_ns, basis, cmd, anchor, caret, data)"
+    push_export(mut out, m, "edit", "$EDIT_PARAMS, mut hdr_out: [u32]", "u32", [
+        "let ok = ${if m.edit.is_some() { author_call(m, edit) } else { edit.clone() }}"
+        "if !ok { return 0u32 }"
+        step_call(m, "now_ns, 0u32, 0u32, 0, 0")
     ])
     push_export(mut out, m, "set_preedit", "utf8: [u8], cursor_start: u32, cursor_end: u32", "bool", [
         "s.host.set_preedit(utf8, cursor_start, cursor_end)"
