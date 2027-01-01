@@ -17,3 +17,6 @@ updates:
         patterns: ["*"]
     ignore:
       - dependency-name: "gpui"
+      # `gpui` 0.3.0 takes a `smallvec` 1 type in `RenderImage::new`.
+      - dependency-name: "smallvec"
+        update-types: ["version-update:semver-major"]
