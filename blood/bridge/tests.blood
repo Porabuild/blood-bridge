@@ -513,3 +513,44 @@ test "measure_text-driven spring settles cleanly in step_pod" {
     pod.close_pod()
     assert pod_settled
 }
+
+@derive(Copy)
+priv enum SplitMsg { Grab, Press }
+
+priv fn draw_split(_app: DemoApp, mut v: ui.View<SplitMsg>) {
+    v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("split", ui.Box { w: .Fixed(40.0), h: .Fixed(100.0) }) { mut v =>
+            v.cursor(.ResizeEW)
+            v.on_drag({ _ev => .Some(SplitMsg.Grab) })
+        }
+        v.button("plain", "Plain", SplitMsg.Press)
+    }
+}
+
+priv fn on_split(mut app: DemoApp, move _msg: SplitMsg, move cmds: ui.Cmds<SplitMsg>) -> ui.Cmds<SplitMsg> {
+    app.clicks += 1u32
+    move cmds
+}
+
+test "a cursor set by the view reaches the header, and stays while dragging" {
+    let host = BridgeHost.open<SplitMsg>(360.0, 200.0, 1.0, true)
+    let app = DemoApp {}
+    let _ = host.step_pod(mut app, 1000000u64, 0u32, 0u32, 0, 0, draw_split, on_split)
+    let over = host.step_pod(mut app, 2000000u64, ui.engine.EV_MOVE, 0u32, 20 * 16, 50 * 16, draw_split, on_split)
+    assert over.cursor_kind == CURSOR_RESIZE_EW
+    let _ = host.step_pod(mut app, 3000000u64, ui.engine.EV_DOWN, 0u32, 20 * 16, 50 * 16, draw_split, on_split)
+    let away = host.step_pod(mut app, 4000000u64, ui.engine.EV_MOVE, 0u32, 300 * 16, 190 * 16, draw_split, on_split)
+    assert away.cursor_kind == CURSOR_RESIZE_EW
+    let done = host.step_pod(mut app, 5000000u64, ui.engine.EV_UP, 0u32, 300 * 16, 190 * 16, draw_split, on_split)
+    assert done.cursor_kind == CURSOR_DEFAULT
+    let button = host.step_pod(mut app, 6000000u64, ui.engine.EV_MOVE, 0u32, 50 * 16, 12 * 16, draw_split, on_split)
+    assert button.cursor_kind == CURSOR_POINTER
+}
+
+test "displays at 2x and above render on a 2x backing at their exact scale" {
+    assert headless_scale(1000u64) == (ui.BackingScale.Scale1x, 1000u64)
+    assert headless_scale(1500u64) == (ui.BackingScale.Scale1x, 1500u64)
+    assert headless_scale(2000u64) == (ui.BackingScale.Retina2x, 1000u64)
+    assert headless_scale(3000u64) == (ui.BackingScale.Retina2x, 1500u64)
+    assert headless_scale(4000u64) == (ui.BackingScale.Retina2x, 2000u64)
+}

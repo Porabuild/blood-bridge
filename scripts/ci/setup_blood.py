@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage pinned SHA-256-verified Blood 0.0.28 (and optional wgpu-native) on GitHub-hosted CI."""
+"""Stage pinned SHA-256-verified Blood 0.0.30 (and optional wgpu-native) on GitHub-hosted CI."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.request import urlopen
 
-BLOOD = "0.0.28"
+BLOOD = "0.0.30"
 WGPU = "29.0.1.1"
 WGPU_FILES = (
     ("webgpu.h", "include/webgpu/webgpu.h", 0o644),
@@ -23,10 +23,10 @@ WGPU_FILES = (
     ("libwgpu_native.so", "lib/libwgpu_native.so", 0o755),
 )
 DIGESTS = {
-    "blood-0.0.28-linux-arm64.tar.gz": "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce",
-    "blood-0.0.28-linux-x86_64.tar.gz": "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b",
-    "blood-0.0.28-macos-arm64.tar.gz": "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1",
-    "blood-0.0.28-windows-x86_64.zip": "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b",
+    "blood-0.0.30-linux-arm64.tar.gz": "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387",
+    "blood-0.0.30-linux-x86_64.tar.gz": "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
+    "blood-0.0.30-macos-arm64.tar.gz": "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed",
+    "blood-0.0.30-windows-x86_64.zip": "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec",
     "wgpu-linux-aarch64-release.zip": "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a",
     "wgpu-linux-x86_64-release.zip": "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a",
 }

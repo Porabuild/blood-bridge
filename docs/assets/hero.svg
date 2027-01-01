@@ -32,7 +32,7 @@
     <circle cx="8" cy="8" r="5" fill="#be1835"/>
     <text x="22" y="13" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" letter-spacing="0.08em" fill="#52525b">PORABUILD · OPEN SOURCE · APACHE-2.0</text>
   </g>
-  <text x="1224" y="51" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#71717a">C-ABI v2 · BWT1 · v0.2.1</text>
+  <text x="1224" y="51" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#71717a">C-ABI v2 · BWT1 · v0.3.0</text>
 
   <!-- Title block -->
   <text x="56" y="106" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="40" font-weight="700" letter-spacing="-0.03em" fill="#18181b">blood-bridge</text>

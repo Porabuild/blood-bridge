@@ -225,21 +225,26 @@ pub fn BridgeHost.close_pod<Msg>(mut host: BridgeHost<Msg>) {
     host.gpu_size = .None
 }
 
+/// Scales above this many thousandths render on a 2x backing. This is not `ui.UI_SCALE_MAX_MILLI`:
+/// with that, a 2x display would get a 1x backing with everything enlarged.
+priv const RETINA_ABOVE_MILLI: u64 = 1600u64
+
+/// Headless targets have a 1x or 2x backing; the UI scale covers the rest, so a 1.25x or 1.5x
+/// display gets one rendered pixel per screen pixel.
+priv fn headless_scale(milli: u64) -> (ui.BackingScale, u64) {
+    let retina = milli > RETINA_ABOVE_MILLI
+    let backing: ui.BackingScale = if retina { .Retina2x } else { .Scale1x }
+    let rest = if retina { milli / 2u64 } else { milli }
+    (backing, std.num.clamp<u64>(rest, ui.UI_SCALE_MIN_MILLI, ui.UI_SCALE_MAX_MILLI))
+}
+
 priv fn ensure_gpu_window<Msg>(mut host: BridgeHost<Msg>) -> bool needs { ui.WindowHost } {
     if host.tier != TIER_GPU_PIXELS {
         host.close_gpu()
         return false
     }
-    // Headless targets have a 1x or 2x backing; the UI scale covers the rest, so a 1.25x or
-    // 1.5x display gets one rendered pixel per screen pixel.
-    let retina = host.scale * 1000.0 > ui.UI_SCALE_MAX_MILLI.to_f32()
-    let backing: ui.BackingScale = if retina { .Retina2x } else { .Scale1x }
     let target_scale = (host.scale * 1000.0 + 0.5).to_u32()
-    let ui_milli = std.num.clamp<u64>(
-        if retina { target_scale.to_u64() / 2u64 } else { target_scale.to_u64() },
-        ui.UI_SCALE_MIN_MILLI,
-        ui.UI_SCALE_MAX_MILLI,
-    )
+    let (backing, ui_milli) = headless_scale(target_scale.to_u64())
     let size = GpuSize {
         w: std.num.max<u32>(1u32, (host.width + 0.5).to_u32())
         h: std.num.max<u32>(1u32, (host.height + 0.5).to_u32())
@@ -375,9 +380,13 @@ pub fn BridgeHost.copy_clipboard<Msg>(mut host: BridgeHost<Msg>, mut out: [u8]) 
     needed.to_u32()
 }
 
-/// Infer OS pointer cursor from hovered Blood control / editable field semantics.
+/// The OS pointer cursor: what the view set with `ui.View.cursor`, also while a drag continues
+/// outside the control. Without one, inferred from the hovered control or editable field.
 /// Guards against disabled/read-only controls and full-viewport modal backdrop buttons.
+/// Blood does not tell an explicit `.Default` from none, so that one is inferred too.
 priv fn infer_cursor<Msg>(s: ui.web.Surface<Msg>, view_w: f32, view_h: f32) -> u32 {
+    let set = s.win.cursor()
+    if set != ui.PointerCursor.Default { return set.raw() }
     let hid = s.win.hovered()
     if hid.is_none() { return CURSOR_DEFAULT }
     if s.win.a11y.node(hid) is .Some(sem) {

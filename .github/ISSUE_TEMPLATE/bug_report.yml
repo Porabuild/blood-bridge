@@ -19,14 +19,14 @@ body:
     id: version
     attributes:
       label: Version / commit
-      placeholder: v0.2.1
+      placeholder: v0.3.0
     validations:
       required: true
   - type: input
     id: env
     attributes:
       label: OS, Blood & Rust versions
-      placeholder: Windows 11 x64, Blood 0.0.28, Rust 1.101.0
+      placeholder: Windows 11 x64, Blood 0.0.30, Rust 1.101.0
     validations:
       required: true
   - type: textarea

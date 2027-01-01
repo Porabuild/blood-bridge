@@ -33,7 +33,7 @@ A Rust host can regenerate the bindings and build the module from `build.rs`, wi
 
 ```toml
 [build-dependencies]
-blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.2.1" }
+blood-bridge-build = { git = "https://github.com/Porabuild/blood-bridge.git", tag = "v0.3.0" }
 ```
 
 ```rust
@@ -66,7 +66,7 @@ Package {
     deps: [
         Dep {
             name: "blood_bindgen"
-            source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.2.1", path: "blood/bindgen" }
+            source: .Git { url: "https://github.com/Porabuild/blood-bridge.git", tag: "v0.3.0", path: "blood/bindgen" }
             caps: [.Fs, .Process, .Stdio]
         }
     ]

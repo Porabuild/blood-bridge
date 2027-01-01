@@ -23,7 +23,7 @@ pub struct ProjectFile {
 priv const REPOSITORY: str = "https://github.com/Porabuild/blood-bridge.git"
 
 priv const WORKSPACE: str = r#"Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["module"]
 }
 "#
@@ -35,7 +35,7 @@ priv const MODULE_PACKAGE: str = r#"Package {
     }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.web", source: .Blood }
+        Dep { name: "ui.web", source: .Blood, allow_ffi: true }
         Dep {
             name: "blood_bridge"
             source: .Git { url: "@URL@", @BLOOD_REF@, path: "blood/bridge" }
@@ -197,7 +197,7 @@ cargo run              # generate bindings, build the module, run the host
 blood test module      # test the Blood side
 ```
 
-You need Rust 1.101 or later and Blood 0.0.28.
+You need Rust 1.101 or later and Blood 0.0.30.
 
 | Path | Contents |
 | --- | --- |
