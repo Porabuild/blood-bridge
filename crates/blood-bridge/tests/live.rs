@@ -350,7 +350,7 @@ fn brightness(px: &blood_bridge::PixelFrame, scale: f32, rect: [f32; 4]) -> f32 
 
 #[test]
 fn gpu_frames_have_the_exact_scale_and_agree_with_the_layout() {
-    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0] {
         let Some(mut session) = open(RenderTier::GpuPixels, scale) else {
             return;
         };

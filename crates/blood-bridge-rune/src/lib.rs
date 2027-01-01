@@ -84,7 +84,7 @@ pub const fn rune_mods_to_blood(mods: Mods) -> u32 {
 }
 
 /// Convert a Rune [`WheelEvent`]'s modifiers, gesture phase, momentum, and source flags into
-/// Blood `0.0.28`'s `EV_SCROLL` `mods` bitfield (`ui.engine.WHEEL_*`).
+/// Blood `0.0.30`'s `EV_SCROLL` `mods` bitfield (`ui.engine.WHEEL_*`).
 #[must_use]
 pub const fn rune_wheel_mods_to_blood(ev: &WheelEvent) -> u32 {
     let base = rune_mods_to_blood(ev.mods);

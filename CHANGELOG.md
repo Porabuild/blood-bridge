@@ -4,6 +4,21 @@ All notable changes to `blood-bridge` and `blood-bindgen` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2027-01-01
+
+### Changed
+
+- **Breaking:** the workspace, `blood-bindgen`, and `blood-bridge-build` now target **Blood `0.0.30`**. Blood no longer switches to older toolchains by itself, so set `toolchain: "0.0.30"` in your `workspace.blood` and run `blood pkg update`.
+- **Breaking:** Blood asks for `allow_ffi: true` on every direct `ui.web` dependency. Add it to your module's `package.blood`; `blood-bindgen init` writes it for new projects. The C-ABI is still version 2.
+
+### Added
+
+- Cursors set with Blood's new `ui.View.cursor` reach the host in `BridgeHeader::cursor_kind`, so splitters show a resize cursor, also while a drag goes on outside them. Controls without one keep the inferred cursor.
+
+### Fixed
+
+- Tier 1 GPU frames at scales above 3.2x were smaller than `size × scale` pixels. They are exact up to 4x.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

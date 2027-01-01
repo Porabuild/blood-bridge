@@ -171,7 +171,7 @@ fn gpui_button_to_blood(button: MouseButton) -> u32 {
     }
 }
 
-/// Convert a GPUI [`ScrollEvent`] into Blood `0.0.28`'s `(dx, dy, mods)` scroll tuple,
+/// Convert a GPUI [`ScrollEvent`] into Blood `0.0.30`'s `(dx, dy, mods)` scroll tuple,
 /// scaling line steps to Blood's native per-line point sizes and packing `keys::WHEEL_*` flags.
 #[must_use]
 pub fn gpui_scroll_to_blood(ev: &ScrollEvent) -> (f32, f32, u32) {

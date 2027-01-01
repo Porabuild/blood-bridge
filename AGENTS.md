@@ -2,7 +2,7 @@
 
 `blood-bridge` is a framework-agnostic Blood-to-native UI & fast-backend FFI runtime, dual-tier GPU/POD renderer, `HostVTable`, and schema code generator (`blood-bindgen`):
 
-- `blood/bridge/` — Blood `0.0.28` package `blood_bridge` (ABI v2, `BinReader`/`BinWriter`, `BWT1`, `BridgeHost`).
+- `blood/bridge/` — Blood `0.0.30` package `blood_bridge` (ABI v2, `BinReader`/`BinWriter`, `BWT1`, `BridgeHost`).
 - `crates/blood-bridge/` — Zero-dep Rust 2024 loader, `BridgeSession`, `WidgetTree`, and `HostVTable`.
 - `crates/blood-bridge-build/` — Zero-dep `build.rs` helper: runs the generator from its own checkout and builds the Blood module.
 - `crates/blood-bridge-rune/` — Generic Rune adapter.

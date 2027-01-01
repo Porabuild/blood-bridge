@@ -118,7 +118,7 @@ pub mod keys {
     pub const WHEEL_NOTCH: u32 = 1 << 23;
     pub const WHEEL_PAGE: u32 = 1 << 24;
 
-    /// Pack `EV_SCROLL` keyboard modifiers (`bits 0..4`) with Blood `0.0.28` wheel gesture
+    /// Pack `EV_SCROLL` keyboard modifiers (`bits 0..4`) with Blood `0.0.30` wheel gesture
     /// phases and source flags (`bits 16..24`).
     #[must_use]
     pub const fn pack_wheel_mods(
